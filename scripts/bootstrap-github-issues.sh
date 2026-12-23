@@ -59,20 +59,17 @@ target_repo = sys.argv[3].strip()
 
 LABELS = [
     ("bug", "D73A4A", "Verified bug, race condition, or stability hazard"),
-    ("enhancement", "A2EEEF", "Lightweight high-ROI UX or capability improvement"),
-    ("good first issue", "7057FF", "Good for newcomers; offline-testable in 1-2 hours"),
-    ("help-wanted", "008672", "Open for community claiming via /claim"),
-    ("claimable", "0E8A16", "Triaged and eligible for /claim"),
-    ("offline-safe", "2EA44F", "100% verifiable offline via unit tests and fixtures without live Douyin login"),
-    ("needs-live-canary", "E99695", "Offline-developable via fixtures; maintainer runs read-only canary before merge"),
-    ("status: claimed", "FBCA04", "Currently claimed by a community contributor"),
+    ("enhancement", "0075CA", "Lightweight UX, feature, or architecture improvement"),
     ("contract-drift", "D93F0B", "Douyin Web DOM / React Fiber / XHR contract drift"),
-    ("area: cli", "1D76DB", "CLI parser, subcommands, and UX"),
-    ("area: runtime", "0052CC", "CDP core, SQLite ledger, POSIX locks, and safety guards"),
-    ("area: adapter-js", "5319E7", "Douyin selectors, endpoints, arbitration, and JS probes"),
-    ("area: read-media", "006B75", "Video/note/article reading, captions, storyboards, and audio"),
-    ("area: agent-skill", "C2E0C6", "AI Agent skills, user forward-index context, and prompt-injection defense"),
-    ("area: testing", "BFD4F2", "Offline fixtures, FakeCDPServer, and CI gates"),
+    ("good first issue", "7057FF", "Good for newcomers; offline-testable in 1-2 hours"),
+    ("help wanted", "008672", "Open for community claiming via /claim"),
+    ("status: claimed", "FBCA04", "Currently claimed by a community contributor"),
+    ("status: blocked", "6E7781", "Blocked by upstream issue/PR; /claim paused"),
+    ("offline-safe", "2EA44F", "100% verifiable offline via unit tests and fixtures"),
+    ("needs-live-canary", "E99695", "Offline-developable; maintainer runs read-only canary before merge"),
+    ("area: runtime", "1D76DB", "Core runtime, CDP, locks, SQLite ledger, guards, and CLI"),
+    ("area: adapter-js", "5319E7", "Douyin selectors, endpoints, JS probes, viewport, and canary"),
+    ("area: testing", "BFD4F2", "Offline fixtures, FakeCDPServer, headless layout, and CI gates"),
 ]
 
 text = seed_path.read_text(encoding="utf-8")

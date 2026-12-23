@@ -8,7 +8,7 @@
 
 <!-- ISSUE_START -->
 TITLE: [Stability] 统一 CLI 进程内 POSIX 文件锁收口，修复 /chat 全系命令与 canary 无锁并发争抢隐患
-LABELS: bug, claimable, help-wanted, area: runtime, area: cli
+LABELS: bug, help wanted, offline-safe, area: runtime
 BODY:
 ### 背景与源码根因
 经全仓源码排查，目前 `read`、`comment`、`react`、`browse`、`share` 模块各自散落调用了 `lock.ensure_locked()`，但 `douyin_bot/cli.py` 直辖的 **`check-inbox`、`read-chat`、`reply`、`say`、`chat-react`、`chat-recall`、`dm-user`、`canary`、`park-work` 完全未挂载互斥锁保护**。
@@ -28,7 +28,7 @@ BODY:
 
 <!-- ISSUE_START -->
 TITLE: [UX/Stability] 修复 /chat 写命令 --send 门禁拦截静默降级退出码 0 陷阱，并新增极简 ledger 挂单排障命令
-LABELS: bug, claimable, help-wanted, area: cli, area: runtime
+LABELS: bug, help wanted, offline-safe, area: runtime
 BODY:
 ### 背景与源码根因
 1. **静默降级“假成功”陷阱**：在 `douyin_bot/features/chat/actions.py`（`send_chat_message`、`run_chat_react`、`run_chat_recall`）中，当前逻辑 `is_dry_run = bool(blocked_by)` 会把所有门禁拦截全部静默降级为 `dry_run=True`。当 Agent 或用户显式执行 `douyin-ctl say "示例好友" "你好"` 或 `reply --send`，但 `send.env` 未开启 `ALLOW_SEND=1` 或会话不在 `allowed_chats` 白名单时，程序不仅白跑一趟浏览器打开会话与草稿演练，最后还**返回退出码 `0`**——与 `like`/`comment`/`share` 在门禁拦截时零浏览器开销立即返回退出码 `5`（`EXIT_BLOCKED_GATE`）的契约不一致，极易误导调用方以为消息已成功发送。
@@ -48,7 +48,7 @@ BODY:
 
 <!-- ISSUE_START -->
 TITLE: [Stability/Testing] 加固 CDPClient WebSocket 半开断连/空帧异常收敛，并构建 FakeCDPServer 离线回环压测基座
-LABELS: claimable, help-wanted, area: runtime, area: testing
+LABELS: enhancement, help wanted, offline-safe, area: runtime, area: testing
 BODY:
 ### 背景与源码根因
 1. **断连裸栈崩溃**：`douyin_bot/runtime/cdp.py` 中 `CDPClient.call()` 在执行 `raw = self.ws.recv(); msg = json.loads(raw)` 时，若浏览器 Tab 渲染进程被系统回收或对端关闭连接返回空字符串 `""` / 底层 `WebSocketConnectionClosedException` / `BrokenPipeError`，会直接抛出未收敛的 `JSONDecodeError` 或 Socket 异常堆栈，破坏 `stdout` 纯单行 JSON 输出契约。
@@ -68,7 +68,7 @@ BODY:
 
 <!-- ISSUE_START -->
 TITLE: [Security] 修复 --wrap-untrusted 对动态字典键（群聊 member_map）与零宽拆分闭合标签的绕过漏洞
-LABELS: good first issue, claimable, help-wanted, area: runtime, area: agent-skill, area: testing
+LABELS: bug, good first issue, help wanted, offline-safe, area: runtime, area: testing
 BODY:
 ### 背景与源码根因
 审视 `douyin_bot/runtime/io_contract.py` 的抗间接提示词注入包裹逻辑，存在三处具体漏口：
@@ -87,7 +87,7 @@ BODY:
 
 <!-- ISSUE_START -->
 TITLE: [Feature/UX] 构建轻量 O(1) 用户正排身份与互动记忆索引（双键归一、好友改名防失联与内联 user_ctx）
-LABELS: enhancement, claimable, help-wanted, area: runtime, area: agent-skill
+LABELS: enhancement, help wanted, offline-safe, area: runtime
 BODY:
 ### 背景与目标
 抖音用户的展示昵称（`nickname`）易变且可能重名，而 `douyin-ctl` 为零常驻短进程：目前一旦白名单好友修改抖音昵称，就会同时触发**“上层 AI Agent 认不出老熟人”、“`allowed_chats` 按名白名单失效拦截”、“`read-chat` / `say` 按原名找不到会话”**三重体验断裂。
@@ -115,7 +115,7 @@ BODY:
 
 <!-- ISSUE_START -->
 TITLE: [Adapter/Canary] 增强 canary --dump-sanitized-fixture：对失败/降级项自动截取最小脱敏 DOM 骨架
-LABELS: good first issue, claimable, help-wanted, contract-drift, area: adapter-js, area: testing
+LABELS: contract-drift, good first issue, help wanted, offline-safe, area: adapter-js, area: testing
 BODY:
 ### 背景与目标
 抖音网页版不定期前端改版是影响长期稳定使用的最大外部变量。目前 `douyin-ctl canary --dump-sanitized-fixture <dir>` 可导出脱敏 JSON 巡检快照；若能在**常规巡检零额外开销**的前提下，仅在某项契约出现 `fail` 或 `degraded` 且显式指定导出夹具时，自动截取目标容器的最小脱敏 DOM 属性骨架（剥离全部业务文本，仅保留 `tagName` / `data-e2e*` / `role` / `aria-*` / SVG `viewBox` 层级结构），即可把前端改版的定位修复时间压缩到 5 分钟以内。
@@ -132,7 +132,7 @@ BODY:
 
 <!-- ISSUE_START -->
 TITLE: [Architecture] 收口 Python 层残留内联 DOM 探针与动态 JS 拼接盲区，强化 arch-guard 唯一真源门禁
-LABELS: enhancement, claimable, help-wanted, offline-safe, area: adapter-js, area: runtime
+LABELS: enhancement, help wanted, offline-safe, area: runtime, area: adapter-js
 BODY:
 ### 背景与源码根因
 架构白皮书约定抖音前端契约统一收口于 `douyin_bot/adapters/douyin/` 与 `douyin_bot/js/*.js`，但当前源码仍存在明显的“声明式契约 vs 过程式内联 JS”双轨撕裂，长期维护时极易滋生散落硬编码：
@@ -154,7 +154,7 @@ BODY:
 
 <!-- ISSUE_START -->
 TITLE: [Adapter/Viewport] 容器相对坐标与语义锚点重构：消除全局 vw 比例断点失效、固定下标偏移 (-3/-1) 与硬编码坐标点击
-LABELS: bug, enhancement, claimable, help-wanted, needs-live-canary, area: adapter-js
+LABELS: bug, help wanted, needs-live-canary, area: adapter-js
 BODY:
 ### 背景与源码根因
 目前仓库虽已将早期 `1280×720` 绝对坐标替换为 `vw / vh` 视口百分比，但在不同尺寸桌面浏览器（如笔记本左右分屏窄窗、13 寸小屏或 125%/150% DPI 缩放）及前端局部改版场景下，仍存在三类几何硬编码隐患：
@@ -179,7 +179,7 @@ BODY:
 
 <!-- ISSUE_START -->
 TITLE: [Testing/CI] 消除离线夹具“Mock 自证断层”：基于本地无头 Chrome + CDPClient 构建多视口 HTML 夹具真实布局回归测试
-LABELS: enhancement, claimable, help-wanted, offline-safe, area: testing, area: adapter-js
+LABELS: enhancement, help wanted, offline-safe, area: adapter-js, area: testing
 BODY:
 ### 背景与源码根因
 审视 `tests/test_selectors_and_fixtures.py` 与 `tests/fixtures/*.html`，当前“零真机夹具驱动测试”存在一处关键结构性断层：
@@ -202,7 +202,7 @@ BODY:
 
 <!-- ISSUE_START -->
 TITLE: [UX/Governance] 建立 offline-safe 与 needs-live-canary 双级贡献验收规范，并在 status 中内聚 --doctor 开箱环境自检
-LABELS: enhancement, good first issue, claimable, help-wanted, offline-safe, area: cli
+LABELS: enhancement, good first issue, help wanted, offline-safe, area: runtime
 BODY:
 ### 背景与目标
 为了让项目长期易于维护且对新用户开箱友好，需要补齐两处高频摩擦点：

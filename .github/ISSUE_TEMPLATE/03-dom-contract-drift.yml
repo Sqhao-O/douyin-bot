@@ -1,7 +1,7 @@
 name: "前端契约漂移上报 (DOM / Fiber / XHR Contract Drift)"
 description: "抖音网页版改版导致选择器、React Fiber 字段或被动 XHR 解析失效时，附 canary 脱敏夹具上报"
 title: "[Drift] "
-labels: ["contract-drift", "help-wanted"]
+labels: ["contract-drift", "help wanted"]
 body:
   - type: markdown
     attributes:

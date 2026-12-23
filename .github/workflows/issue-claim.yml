@@ -28,7 +28,8 @@ jobs:
             const MAX_ACTIVE_CLAIMS = 2;
             const STALE_DAYS = 7;
             const CLAIMED_LABEL = "status: claimed";
-            const CLAIMABLE_LABELS = new Set(["help-wanted", "good first issue", "claimable"]);
+            const BLOCKED_LABEL = "status: blocked";
+            const CLAIMABLE_LABELS = new Set(["help wanted", "good first issue"]);
             const MAINTAINER_ASSOC = new Set(["OWNER", "MEMBER", "COLLABORATOR"]);
 
             const issue = context.payload.issue;
@@ -122,7 +123,15 @@ jobs:
             if (currentAssignees.length > 0) {
               await postReply(
                 `@${actor} 该 Issue 当前已由 ${currentAssignees.map((u) => `@${u}`).join(", ")} 认领。` +
-                `若 ${STALE_DAYS} 天内无进展且未关联开启中的 PR，系统会自动释放；你也可以先看看其他带 \`good first issue\` 或 \`help-wanted\` 标签的任务。`
+                `若 ${STALE_DAYS} 天内无进展且未关联开启中的 PR，系统会自动释放；你也可以先看看其他带 \`good first issue\` 或 \`help wanted\` 标签的任务。`
+              );
+              return;
+            }
+
+            if (issueLabels.has(BLOCKED_LABEL) && !isMaintainer) {
+              await postReply(
+                `@${actor} 该 Issue 当前标记为 \`${BLOCKED_LABEL}\`（存在未合入的上游依赖），暂缓认领。` +
+                `请等待依赖合入、维护者移除 \`${BLOCKED_LABEL}\` 标签后再评论 \`/claim\`。`
               );
               return;
             }
@@ -130,7 +139,7 @@ jobs:
             const hasClaimableLabel = [...issueLabels].some((lb) => CLAIMABLE_LABELS.has(lb));
             if (!hasClaimableLabel && !isMaintainer) {
               await postReply(
-                `@${actor} 该 Issue 尚未标记为可认领状态（需包含 \`good first issue\`、\`help-wanted\` 或 \`claimable\` 标签）。` +
+                `@${actor} 该 Issue 尚未标记为可认领状态（需包含 \`good first issue\` 或 \`help wanted\` 标签，且不含 \`${BLOCKED_LABEL}\`）。` +
                 `请等待维护者完成需求分诊与合规确认后再认领。`
               );
               return;

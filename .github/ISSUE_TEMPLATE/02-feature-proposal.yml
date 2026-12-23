@@ -40,7 +40,7 @@ body:
     attributes:
       label: "认领意愿"
       options:
-        - "维护者确认方案并打上 help-wanted 标签后，我愿意评论 /claim 认领实现"
+        - "维护者确认方案并打上 help wanted 标签后，我愿意评论 /claim 认领实现"
         - "我仅提出需求与思路，欢迎社区其他伙伴认领实现"
     validations:
       required: true

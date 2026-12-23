@@ -25,10 +25,20 @@
 
 ## 3. Issue 认领与“零真机夹具驱动”开发流程
 
-### 3.1 认领 Issue（`/claim` 自动认领机制）
-1. 在带有 `good first issue`、`help-wanted` 或 `claimable` 标签的未分配 Issue 下直接评论 **`/claim`**，GitHub Actions（[`.github/workflows/issue-claim.yml`](.github/workflows/issue-claim.yml)）会自动将该 Issue 分配给你并添加 `status: claimed` 标签（聚焦稳定性、长期可维护性与跨视口普适性的 10 个种子任务见 [`docs/SEED_ISSUES.md`](docs/SEED_ISSUES.md)）。
+### 3.1 认领 Issue（`/claim` 自动认领机制）与精简标签体系
+1. 在带有 `help wanted` 或 `good first issue` 标签、且未标记 `status: blocked` 的未分配 Issue 下直接评论 **`/claim`**，GitHub Actions（[`.github/workflows/issue-claim.yml`](.github/workflows/issue-claim.yml)）会自动将该 Issue 分配给你并添加 `status: claimed` 标签（聚焦稳定性、长期可维护性与跨视口普适性的 10 个种子任务见 [`docs/SEED_ISSUES.md`](docs/SEED_ISSUES.md)）。
 2. 为避免任务长期悬空，机器人限制每位贡献者最多同时认领 **2** 个进行中的 Issue；若认领后 **7 天**内无活动更新且未关联开启中的 Pull Request（在 PR 描述写明 `Fixes #<编号>`），系统会自动释放以便其他伙伴接力；中途无法继续也可随时评论 **`/unclaim`** 主动释放。
 3. 改动较大的特性请先开 Draft PR 同步方向，避免走偏返工。
+
+仓库统一采用 **12 个正交标签**（禁止随手新建同义标签；重复/不计划处理直接使用 GitHub 原生 Close reason）：
+
+| 维度 | 标签 | 含义 |
+| --- | --- | --- |
+| 类型 | `bug`、`enhancement`、`contract-drift` | 缺陷 / 优化或新能力 / 抖音前端契约漂移 |
+| 社区入口 | `good first issue`、`help wanted` | 新手友好 / 欢迎认领（兼容 GitHub Contribute 页） |
+| 流程状态 | `status: claimed`、`status: blocked` | 已认领 / 上游依赖阻塞（`/claim` 自动拦截） |
+| 验收级别 | `offline-safe`、`needs-live-canary` | 纯离线闭环 / 合并前维护者跑只读 `canary` |
+| 模块区域 | `area: runtime`、`area: adapter-js`、`area: testing` | 内核·CLI·安全 / 适配器·JS·视口·Canary / 夹具·回环·CI |
 
 ### 3.2 本地开发环境搭建（macOS / Linux，耗时 1 分钟）
 
