@@ -26,7 +26,7 @@
 ## 3. Issue 认领与“零真机夹具驱动”开发流程
 
 ### 3.1 认领 Issue（`/claim` 自动认领机制）
-1. 在带有 `good first issue`、`help-wanted` 或 `claimable` 标签的未分配 Issue 下直接评论 **`/claim`**，GitHub Actions（[`.github/workflows/issue-claim.yml`](.github/workflows/issue-claim.yml)）会自动将该 Issue 分配给你并添加 `status: claimed` 标签（聚焦稳定性与使用体验的 6 个纯离线可验收任务见 [`docs/SEED_ISSUES.md`](docs/SEED_ISSUES.md)）。
+1. 在带有 `good first issue`、`help-wanted` 或 `claimable` 标签的未分配 Issue 下直接评论 **`/claim`**，GitHub Actions（[`.github/workflows/issue-claim.yml`](.github/workflows/issue-claim.yml)）会自动将该 Issue 分配给你并添加 `status: claimed` 标签（聚焦稳定性、长期可维护性与跨视口普适性的 10 个种子任务见 [`docs/SEED_ISSUES.md`](docs/SEED_ISSUES.md)）。
 2. 为避免任务长期悬空，机器人限制每位贡献者最多同时认领 **2** 个进行中的 Issue；若认领后 **7 天**内无活动更新且未关联开启中的 Pull Request（在 PR 描述写明 `Fixes #<编号>`），系统会自动释放以便其他伙伴接力；中途无法继续也可随时评论 **`/unclaim`** 主动释放。
 3. 改动较大的特性请先开 Draft PR 同步方向，避免走偏返工。
 
@@ -39,10 +39,11 @@ python3 -m venv venv
 ./venv/bin/pip install -e .
 ```
 
-### 3.3 无需登录抖音真机的夹具驱动开发（Fixture-Driven Workflow）
+### 3.3 夹具驱动开发与双级验收边界（`offline-safe` vs `needs-live-canary`）
 
-仓库 `tests/fixtures/` 内已沉淀 13 份经严格脱敏的真实 DOM HTML 子树与 XHR JSON 样本：
-- 修改 `douyin_bot/js/*.js` 或 `douyin_bot/adapters/douyin/` 时，可直接补充或更新 `tests/fixtures/` 下的脱敏样本，并在 `tests/test_selectors_and_fixtures.py` / 对应功能单测中验证；
+仓库 `tests/fixtures/` 内已沉淀 13 份经严格脱敏的真实 DOM HTML 子树与 XHR JSON 样本，并根据物理可测边界实行双级验收：
+- **`offline-safe`（纯离线闭环合入）**：涉及 `runtime/`（锁、账本、护栏、CDP 连接、SQLite 索引）、CLI、协议 JSON 解析与测试基建的改动，无需抖音真机，跑通下方五步离线门禁即可直接验收合入；
+- **`needs-live-canary`（离线夹具开发 + 合并前只读真机核验）**：触碰 `douyin_bot/js/*.js`、`douyin_bot/adapters/douyin/selectors.py` 或视口几何/遮挡逻辑的改动，贡献者同样无需真机即可基于 `tests/fixtures/` 完成开发并提交 PR，合并前将由维护者运行一次只读 `douyin-ctl canary --suite all` 实机核验 React Fiber 原型链与异步水合契约；
 - 如你在本地浏览器真机复现了前端改版，请**务必使用内置脱敏导出命令**生成夹具，切勿手拷原始页面源码：
   ```bash
   douyin-ctl canary --suite all --dump-sanitized-fixture /tmp/sanitized-fx

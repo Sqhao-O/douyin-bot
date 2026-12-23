@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Idempotently bootstrap standard GitHub labels and the 6 claimable seed issues
+# Idempotently bootstrap standard GitHub labels and the curated claimable seed issues
 # parsed directly from `docs/SEED_ISSUES.md` using the GitHub CLI (`gh`).
 #
 # Defaults to DRY-RUN (zero network mutations, works offline).
@@ -63,6 +63,8 @@ LABELS = [
     ("good first issue", "7057FF", "Good for newcomers; offline-testable in 1-2 hours"),
     ("help-wanted", "008672", "Open for community claiming via /claim"),
     ("claimable", "0E8A16", "Triaged and eligible for /claim"),
+    ("offline-safe", "2EA44F", "100% verifiable offline via unit tests and fixtures without live Douyin login"),
+    ("needs-live-canary", "E99695", "Offline-developable via fixtures; maintainer runs read-only canary before merge"),
     ("status: claimed", "FBCA04", "Currently claimed by a community contributor"),
     ("contract-drift", "D93F0B", "Douyin Web DOM / React Fiber / XHR contract drift"),
     ("area: cli", "1D76DB", "CLI parser, subcommands, and UX"),
@@ -86,10 +88,17 @@ for idx, match in enumerate(block_re.finditer(text), 1):
         raise SystemExit(f"[bootstrap-issues] Malformed ISSUE block #{idx} in {seed_path}")
     title = m_title.group(1).strip()
     labels = [lb.strip() for lb in m_labels.group(1).split(",") if lb.strip()]
-    body = m_body.group(1).strip() + (
-        "\n\n---\n"
-        "> **认领方式**：欢迎在本 Issue 下直接评论 `/claim` 自动认领（无需拥有抖音真机，跑通本地五步离线门禁即可提交 PR，并在 PR 描述写明 `Fixes #<本单编号>`）。"
-    )
+    if "needs-live-canary" in labels:
+        claim_footer = (
+            "\n\n---\n"
+            "> **认领与双级验收说明**：欢迎在本 Issue 下直接评论 `/claim` 自动认领（无需登录抖音真机即可基于离线夹具完成开发并跑通本地五步门禁提交 PR，在 PR 描述写明 `Fixes #<本单编号>`；因涉及前端 DOM/视口定位契约，合并前将由维护者执行一次只读 `douyin-ctl canary --suite all` 实机核验放行）。"
+        )
+    else:
+        claim_footer = (
+            "\n\n---\n"
+            "> **认领方式**：欢迎在本 Issue 下直接评论 `/claim` 自动认领（无需拥有抖音真机，跑通本地五步离线门禁即可闭环验收提交 PR，并在 PR 描述写明 `Fixes #<本单编号>`）。"
+        )
+    body = m_body.group(1).strip() + claim_footer
     issues.append({"title": title, "labels": labels, "body": body})
 
 if not issues:

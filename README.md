@@ -114,7 +114,7 @@ douyin-bot/
 │   └── send.env.example           # 本地私密配置模板（默认 DOUYIN_BOT_ALLOW_SEND=0）
 ├── docs/
 │   ├── ARCHITECTURE.md            # 四层架构白皮书、7 条红线与 11 项抖音真机 DOM/Fiber 勘探真值
-│   ├── SEED_ISSUES.md             # v2.2 聚焦稳定性与体验的 6 个纯离线可验收种子任务清单
+│   ├── SEED_ISSUES.md             # v2.2–v2.3 聚焦稳定性、可维护性与跨视口的 10 个高价值种子任务清单
 │   ├── MUSE_SKILL.md              # 远程常驻 Linux 主机 × 云端 AI Agent SSH 协同范本
 │   └── SYNC.md                    # 开发机 ↔ 远程常驻 Linux 主机双向脱敏同步指南
 ├── scripts/
@@ -166,7 +166,7 @@ python3 scripts/pii-check.py
 python3 -W error::ResourceWarning -m unittest discover -s tests -v
 ```
 
-欢迎在 Issue 下评论 `/claim` 参与社区共建！`v2.2` 聚焦稳定性与使用体验的 6 个精简高价值任务见 [`docs/SEED_ISSUES.md`](docs/SEED_ISSUES.md)，版本记录见 [`CHANGELOG.md`](CHANGELOG.md)，完整架构契约见 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)，贡献流程与五步离线门禁见 [`CONTRIBUTING.md`](CONTRIBUTING.md)。
+欢迎在 Issue 下评论 `/claim` 参与社区共建！聚焦稳定性、反硬编码架构与跨视口体验的 10 个精简高价值任务见 [`docs/SEED_ISSUES.md`](docs/SEED_ISSUES.md)，版本记录见 [`CHANGELOG.md`](CHANGELOG.md)，完整架构契约见 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)，贡献流程与双级验收门禁见 [`CONTRIBUTING.md`](CONTRIBUTING.md)。
 
 ---
 

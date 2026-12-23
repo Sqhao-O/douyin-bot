@@ -510,7 +510,7 @@ class TestArchGuardAndOpenSourceGovernanceFiles(unittest.TestCase):
             self.assertNotIn("${{", claim_src)
             self.assertIn("context.payload", claim_src)
 
-            # Verify seed issue bootstrapper parses all 6 curated v2.2 claimable issues in offline dry-run mode
+            # Verify seed issue bootstrapper parses all 10 curated claimable issues in offline dry-run mode
             boot_proc = subprocess.run(
                 ["bash", str(SCRIPTS_DIR / "bootstrap-github-issues.sh"), "--dry-run"],
                 capture_output=True,
@@ -518,7 +518,7 @@ class TestArchGuardAndOpenSourceGovernanceFiles(unittest.TestCase):
                 timeout=10,
             )
             self.assertEqual(boot_proc.returncode, 0, msg=boot_proc.stderr)
-            self.assertIn("6 seed issues", boot_proc.stdout)
+            self.assertIn("10 seed issues", boot_proc.stdout)
 
 
 if __name__ == "__main__":

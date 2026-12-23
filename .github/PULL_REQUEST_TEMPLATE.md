@@ -5,6 +5,7 @@
 ## 改动摘要
 
 - **涉及分层**：`[ ] runtime` / `[ ] adapters/douyin` / `[ ] js` / `[ ] features` / `[ ] bin & scripts` / `[ ] docs & CI`
+- **验收级别**：`[ ] offline-safe（纯离线闭环）` / `[ ] needs-live-canary（触碰 DOM 选择器、JS 探针或视口几何，合并前需维护者跑只读 canary 核验）`
 - **核心改动说明**：
   - 
 
