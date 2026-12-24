@@ -22,6 +22,10 @@ SYNTHETIC_AWEME_MIN = 7000000000000000001
 SYNTHETIC_AWEME_MAX = 7000000000000009999
 
 _AWEME_19_RE = re.compile(r"(?<!\d)(7\d{18})(?!\d)")
+# Douyin sec_uid shape; the synthetic replacement matches this pattern too, so
+# re-sanitizing already-synthetic text is idempotent.
+_SEC_UID_RE = re.compile(r"MS4wLjAB[0-9A-Za-z_-]+")
+SYNTHETIC_SEC_UID = "MS4wLjABAAAA_SYNTHETIC_SEC_UID"
 _HOME_PATH_RE = re.compile(r"/(?:Users|home)/([A-Za-z0-9._-]{2,32})(?=[/\s\"'`):,]|$)")
 _IPV4_RE = re.compile(
     r"(?<![0-9.])((?:25[0-5]|2[0-4]\d|1?\d?\d)(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3})(?![0-9.])"
@@ -475,6 +479,8 @@ def sanitize_fixture_text(
     Sanitize HTML/JSON fixture text:
       - Maps all real 19-digit IDs (7xxxxxxxxxxxxxxxxxx) deterministically into
         7000000000000000001..7000000000000009999.
+      - Replaces every sec_uid-shaped token (MS4wLjAB...) with the synthetic
+        MS4wLjABAAAA_SYNTHETIC_SEC_UID, wherever it appears in the text.
       - Redacts secrets, sensitive IPv4 literals, personal /Users/<name> or /home/<name> paths,
         local blocklist entries, and optional explicit redaction strings.
     """
@@ -524,6 +530,10 @@ def sanitize_fixture_text(
 
     # 6. Map real 19-digit IDs into 7000000000000000001..7000000000000009999
     out = _AWEME_19_RE.sub(lambda m: _allocate_synthetic_id(m.group(1), mapping), out)
+
+    # 7. Replace sec_uid-shaped tokens with the synthetic sec_uid (idempotent:
+    # the synthetic value itself matches the pattern and maps to itself).
+    out = _SEC_UID_RE.sub(SYNTHETIC_SEC_UID, out)
 
     if id_map is not None:
         id_map.update(mapping)
@@ -647,6 +657,7 @@ def export_sanitized_fixture(
 __all__ = [
     "SYNTHETIC_AWEME_MIN",
     "SYNTHETIC_AWEME_MAX",
+    "SYNTHETIC_SEC_UID",
     "PiiGateError",
     "_probe_viewport_rect",
     "capture_failure_diag",

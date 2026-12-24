@@ -22,6 +22,7 @@ JS_MODULES: Tuple[str, ...] = (
     "chat_probe.js",
     "media_probe.js",
     "page_probe.js",
+    "dom_skeleton.js",
 )
 
 

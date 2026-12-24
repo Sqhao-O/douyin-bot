@@ -41,11 +41,15 @@ jobs:
           python - "${RUNNER_TEMP}/wheelhouse" <<'PY'
           import sys, zipfile
           from pathlib import Path
+          from douyin_bot.js import JS_MODULES
           whls = list(Path(sys.argv[1]).glob("douyin_bot-*.whl"))
           assert len(whls) == 1, f"Expected 1 wheel, got {whls}"
           with zipfile.ZipFile(whls[0]) as zf:
               js_files = sorted(n for n in zf.namelist() if n.startswith("douyin_bot/js/") and n.endswith(".js"))
-          assert len(js_files) == 7, f"Expected 7 bundled JS probes in wheel, got {js_files}"
+          bundled = {Path(n).name for n in js_files}
+          assert bundled == set(JS_MODULES), (
+              f"Wheel JS probes {sorted(bundled)} != JS_MODULES {sorted(JS_MODULES)}"
+          )
           print(f"[wheel-check] PASS — {whls[0].name} bundles all {len(js_files)} JS probes.")
           PY
 
