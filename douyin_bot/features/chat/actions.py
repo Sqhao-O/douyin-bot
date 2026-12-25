@@ -69,6 +69,24 @@ def _record_send_log(chat: str, db_path: Optional[Union[Path, str]] = None) -> N
         pass
 
 
+def _normalize_gate_block_payload(
+    ctx: WriteWorkflowContext,
+    payload: Dict[str, Any],
+    code: int,
+) -> None:
+    if code != EXIT_BLOCKED_GATE:
+        return
+    if payload.get("error") == "send_env_disabled":
+        payload["error"] = "blocked_by_send_env"
+    if isinstance(payload.get("blocked_by"), list):
+        payload["blocked_by"] = [
+            "send.env_DOUYIN_BOT_ALLOW_SEND!=1" if b == "send_env_disabled" else b
+            for b in payload["blocked_by"]
+        ]
+    if "whitelist" in ctx.extra and "whitelist" not in payload:
+        payload["whitelist"] = ctx.extra["whitelist"]
+
+
 def _check_chat_tab_safety(
     ctx: WriteWorkflowContext,
     health_check_fn: Optional[Callable[[Any], Dict[str, Any]]],
@@ -142,30 +160,44 @@ def send_chat_message(
     has_text_payload = bool(clean_text or clean_quote or clean_mentions)
     modality = "image_text" if (clean_image and has_text_payload) else ("image" if clean_image else "text")
 
-    last_sec: Optional[int] = None
-    if skip_action_gate:
-        blocked_by = [] if send else ["missing_--send_flag"]
-        if clean_text:
-            sens = guards.check_sensitive_text(clean_text, send_env_file=send_env_file)
-            if sens:
-                blocked_by.append(sens)
-    else:
-        gate_info = evaluate_chat_send_gates(chat, bool(send), text=clean_text, db_path=db_path, send_env_file=send_env_file)
-        blocked_by = list(gate_info["blocked_by"])
-        if not enforce_whitelist:
-            blocked_by = [b for b in blocked_by if not b.startswith("chat_not_in_whitelist:")]
-        last_sec = gate_info["last_sec"]
+    is_dry_run = not bool(send)
+    blocked_by: List[str] = []
+    if is_dry_run:
+        if skip_action_gate:
+            blocked_by = ["missing_--send_flag"]
+            if clean_text:
+                sens = guards.check_sensitive_text(clean_text, send_env_file=send_env_file)
+                if sens:
+                    blocked_by.append(sens)
+        else:
+            gate_info = evaluate_chat_send_gates(chat, False, text=clean_text, db_path=db_path, send_env_file=send_env_file)
+            blocked_by = list(gate_info["blocked_by"])
+            if not enforce_whitelist:
+                blocked_by = [b for b in blocked_by if not b.startswith("chat_not_in_whitelist:")]
 
-    is_dry_run = bool(blocked_by)
     _connect_chat = connect_chat_fn or cdp_rt.connect_chat_hydrated
     _ensure_open = ensure_open_fn or ensure_conversation_open
     chat_ensured: Dict[str, Any] = {}
     state: Dict[str, Any] = {"fuse_recorded": False, "image_phase_confirmed": None}
 
+    def _validate(ctx: WriteWorkflowContext) -> Optional[Tuple[Dict[str, Any], int]]:
+        if not ctx.dry_run and clean_text:
+            sens = guards.check_sensitive_text(clean_text, send_env_file=ctx.send_env_file)
+            if sens:
+                return {
+                    "ok": False,
+                    "sent": False,
+                    "error": sens,
+                    "blocked_by": [sens],
+                }, EXIT_INVALID_ARG
+        return None
+
     def _open_session(ctx: WriteWorkflowContext) -> Any:
         nonlocal chat_ensured
-        if not is_dry_run and last_sec is not None and 0 <= last_sec < 3:
-            time.sleep(random.uniform(1.2, 2.6))
+        if not ctx.dry_run and not skip_action_gate:
+            last_sec = guards.seconds_since_last_send(db_path=ctx.db_path)
+            if last_sec is not None and 0 <= last_sec < 3:
+                time.sleep(random.uniform(1.2, 2.6))
         c, ensured = _connect_chat(bring_to_front=True)
         chat_ensured = ensured or {}
         ctx.extra["chat_ensured"] = chat_ensured
@@ -512,6 +544,7 @@ def send_chat_message(
 
     def _format_result(ctx: WriteWorkflowContext, payload: Dict[str, Any], code: int) -> Tuple[Dict[str, Any], int]:
         payload["chat"] = chat
+        _normalize_gate_block_payload(ctx, payload, code)
         if code == EXIT_CAPTCHA_OR_AUTH and payload.get("ledger_status") == ledger.STATUS_CONFIRMED:
             payload["ok"] = False
             payload["verified"] = False
@@ -530,7 +563,9 @@ def send_chat_message(
         dry_run=is_dry_run,
         audit_retry=audit_retry,
         max_attempts=max_attempts,
-        skip_action_gate=True,
+        chat_name=chat,
+        require_whitelist=enforce_whitelist,
+        skip_action_gate=skip_action_gate,
         fuse_action_type=fuse_action_type,
         fuse_target_key=chat,
         record_fuse=False,
@@ -542,6 +577,7 @@ def send_chat_message(
         diag_tag=action_type,
     )
     out, exit_code = runner.run(
+        validate=_validate,
         open_session=_open_session,
         safety_check=lambda ctx: _check_chat_tab_safety(ctx, health_check_fn),
         audit_remote=_audit_remote,
@@ -625,9 +661,11 @@ def run_chat_react(
     ensure_open_fn: Optional[Callable[[Any, str], Dict[str, Any]]] = None,
 ) -> Tuple[Dict[str, Any], int]:
     """React with an emoji to a specific message in `/chat` via WriteWorkflowRunner + 5-state ledger."""
-    gate_info = evaluate_chat_send_gates(chat, bool(send), db_path=db_path, send_env_file=send_env_file)
-    blocked_by = list(gate_info["blocked_by"])
-    is_dry_run = bool(blocked_by)
+    is_dry_run = not bool(send)
+    blocked_by: List[str] = []
+    if is_dry_run:
+        gate_info = evaluate_chat_send_gates(chat, False, db_path=db_path, send_env_file=send_env_file)
+        blocked_by = list(gate_info["blocked_by"])
     _connect_chat = connect_chat_fn or cdp_rt.connect_chat_hydrated
     _ensure_open = ensure_open_fn or ensure_conversation_open
     chat_ensured: Dict[str, Any] = {}
@@ -682,7 +720,8 @@ def run_chat_react(
     def _format(ctx: WriteWorkflowContext, payload: Dict[str, Any], code: int) -> Tuple[Dict[str, Any], int]:
         payload["chat"] = chat
         payload["chat_tab_created"] = bool(chat_ensured.get("created", False))
-        if "reacted" not in payload and code == EXIT_BLOCKED_GATE:
+        _normalize_gate_block_payload(ctx, payload, code)
+        if "reacted" not in payload and code in (EXIT_BLOCKED_GATE, EXIT_CAPTCHA_OR_AUTH):
             payload["reacted"] = False
         return payload, code
 
@@ -694,7 +733,9 @@ def run_chat_react(
         dry_run=is_dry_run,
         audit_retry=audit_retry,
         max_attempts=max_attempts,
-        skip_action_gate=True,
+        chat_name=chat,
+        require_whitelist=True,
+        skip_action_gate=False,
         fuse_target_key=chat,
         park_on_exit=False,
         db_path=db_path,
@@ -726,9 +767,11 @@ def run_chat_recall(
     ensure_open_fn: Optional[Callable[[Any, str], Dict[str, Any]]] = None,
 ) -> Tuple[Dict[str, Any], int]:
     """Recall one of OUR OWN messages in `/chat` via WriteWorkflowRunner + 5-state ledger."""
-    gate_info = evaluate_chat_send_gates(chat, bool(send), db_path=db_path, send_env_file=send_env_file)
-    blocked_by = list(gate_info["blocked_by"])
-    is_dry_run = bool(blocked_by)
+    is_dry_run = not bool(send)
+    blocked_by: List[str] = []
+    if is_dry_run:
+        gate_info = evaluate_chat_send_gates(chat, False, db_path=db_path, send_env_file=send_env_file)
+        blocked_by = list(gate_info["blocked_by"])
     _connect_chat = connect_chat_fn or cdp_rt.connect_chat_hydrated
     _ensure_open = ensure_open_fn or ensure_conversation_open
     chat_ensured: Dict[str, Any] = {}
@@ -788,7 +831,8 @@ def run_chat_recall(
     def _format(ctx: WriteWorkflowContext, payload: Dict[str, Any], code: int) -> Tuple[Dict[str, Any], int]:
         payload["chat"] = chat
         payload["chat_tab_created"] = bool(chat_ensured.get("created", False))
-        if "recalled" not in payload and code == EXIT_BLOCKED_GATE:
+        _normalize_gate_block_payload(ctx, payload, code)
+        if "recalled" not in payload and code in (EXIT_BLOCKED_GATE, EXIT_CAPTCHA_OR_AUTH):
             payload["recalled"] = False
         return payload, code
 
@@ -800,7 +844,9 @@ def run_chat_recall(
         dry_run=is_dry_run,
         audit_retry=audit_retry,
         max_attempts=max_attempts,
-        skip_action_gate=True,
+        chat_name=chat,
+        require_whitelist=True,
+        skip_action_gate=False,
         fuse_target_key=chat,
         park_on_exit=False,
         db_path=db_path,

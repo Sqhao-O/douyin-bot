@@ -29,8 +29,10 @@ from douyin_bot.js import JS_DIR  # noqa: E402
 from douyin_bot.runtime import ledger as runtime_ledger  # noqa: E402
 from douyin_bot.runtime import safety as runtime_safety  # noqa: E402
 from douyin_bot.runtime.io_contract import (  # noqa: E402
+    EXIT_BLOCKED_GATE,
     EXIT_CAPTCHA_OR_AUTH,
     EXIT_FAILED_DEFINITE,
+    EXIT_INVALID_ARG,
     EXIT_OK,
     EXIT_UNKNOWN_AUDIT,
 )
@@ -1782,6 +1784,22 @@ console.log(JSON.stringify({{
         self.assertTrue(a_follow.unfollow)
         self.assertFalse(a_follow.send)
 
+        a_ledger_list = parser.parse_args(["ledger", "list", "--pending-only", "--limit", "5"])
+        self.assertEqual(a_ledger_list.ledger_action, "list")
+        self.assertTrue(a_ledger_list.pending_only)
+        self.assertEqual(a_ledger_list.limit, 5)
+
+        a_ledger_res = parser.parse_args([
+            "ledger", "resolve", "t_fix_1", "--status", "CONFIRMED",
+            "--aweme-id", "7000000000000000001", "--action-type", "chat_send", "--note", "checked",
+        ])
+        self.assertEqual(a_ledger_res.ledger_action, "resolve")
+        self.assertEqual(a_ledger_res.task_id, "t_fix_1")
+        self.assertEqual(a_ledger_res.status, "CONFIRMED")
+        self.assertEqual(a_ledger_res.aweme_id, "7000000000000000001")
+        self.assertEqual(a_ledger_res.action_type, "chat_send")
+        self.assertEqual(a_ledger_res.note, "checked")
+
         # Verify every registered subcommand can format --help cleanly without crashing
         subparsers_actions = [a for a in parser._actions if hasattr(a, "choices") and isinstance(a.choices, dict)]
         self.assertTrue(subparsers_actions)
@@ -1790,7 +1808,7 @@ console.log(JSON.stringify({{
             "status", "ensure-chat", "check-inbox", "read-chat", "reply", "say",
             "chat-react", "chat-recall", "dm-user", "canary",
             "read", "comments", "comment", "like", "favorite", "comment-like",
-            "feed", "profile", "search", "notifications", "follow", "engage", "fsm",
+            "feed", "profile", "search", "notifications", "follow", "engage", "fsm", "ledger",
         ):
             self.assertIn(required_cmd, sub_map)
             help_txt = sub_map[required_cmd].format_help()
@@ -3379,6 +3397,267 @@ console.log(JSON.stringify({{ synced, conflict, emptyChat, headerOnly }}));
             self.assertEqual(cdp_audit.calls, [])
             row_au = runtime_ledger.get_action("t_i14_audit", "TargetChat", "chat_send", db_path=db_path)
             self.assertEqual(row_au["status"], runtime_ledger.STATUS_UNKNOWN_NEED_AUDIT)
+
+
+class TestIssue3ChatWriteGateStrictExitCodes(unittest.TestCase):
+    """Issue #3: /chat --send / say write gates fail-closed BEFORE CDP with exit 5 (or 2 / 3), never silent dry-run exit 0."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.ctl = _load_douyin_ctl_module()
+
+    def _init_env(self, td: Path, *, allow_send: bool = True, whitelist: tuple[str, ...] = ("示例好友",), extra_env: str = ""):
+        td.mkdir(parents=True, exist_ok=True)
+        db_path = td / "state.db"
+        env_path = td / "send.env"
+        _init_temp_state_db(db_path)
+        runtime_ledger.init_schema(db_path)
+        val = "1" if allow_send else "0"
+        env_path.write_text(f"DOUYIN_BOT_ALLOW_SEND={val}\nSEESTARS_ALLOW_SEND={val}\n{extra_env}", encoding="utf-8")
+        con = sqlite3.connect(str(db_path))
+        try:
+            for name in whitelist:
+                con.execute("INSERT OR IGNORE INTO allowed_chats(chat_name, note) VALUES(?, 'test')", (name,))
+            con.commit()
+        finally:
+            con.close()
+        return db_path, env_path
+
+    def test_send_chat_message_blocked_gates_exit_5_zero_cdp(self):
+        from douyin_bot.runtime import db as rt_db
+        from douyin_bot.runtime import guards as rt_guards
+
+        connect_spy = mock.MagicMock(side_effect=AssertionError("blocked gate must never open CDP"))
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+
+            # 1) ALLOW_SEND=0 -> exit 5, dry_run=False, sent=False, zero CDP
+            db1, env1 = self._init_env(root / "c1", allow_send=False)
+            out1, code1 = dchat.send_chat_message(
+                "示例好友", text="你好", send=True, task_id="t_gate_env",
+                db_path=db1, send_env_file=env1, connect_chat_fn=connect_spy,
+            )
+            self.assertEqual(code1, EXIT_BLOCKED_GATE)
+            self.assertFalse(out1["ok"])
+            self.assertFalse(out1["sent"])
+            self.assertFalse(out1["dry_run"])
+            self.assertEqual(out1["error"], "blocked_by_send_env")
+            self.assertIn("send.env_DOUYIN_BOT_ALLOW_SEND!=1", out1["blocked_by"])
+            self.assertIsNone(runtime_ledger.get_action("t_gate_env", "示例好友", "chat_send", db_path=db1))
+
+            # Also verify via CLI `say` handler
+            parser = self.ctl.build_parser()
+            buf = io.StringIO()
+            with mock.patch.object(self.ctl, "STATE_DB", db1), \
+                 mock.patch.object(self.ctl, "SEND_ENV_FILE", env1), \
+                 mock.patch.object(self.ctl, "connect_chat_hydrated", connect_spy), \
+                 mock.patch("sys.stdout", buf):
+                with self.assertRaises(SystemExit) as cm:
+                    self.ctl.cmd_reply(parser.parse_args(["say", "示例好友", "你好"]))
+            self.assertEqual(cm.exception.code, EXIT_BLOCKED_GATE)
+            cli_out = json.loads(buf.getvalue())
+            self.assertFalse(cli_out["ok"])
+            self.assertFalse(cli_out["sent"])
+            self.assertFalse(cli_out["dry_run"])
+
+            # 2) Non-whitelisted chat -> exit 5, dry_run=False, zero CDP
+            db2, env2 = self._init_env(root / "c2", allow_send=True, whitelist=("示例好友",))
+            out2, code2 = dchat.send_chat_message(
+                "陌生人", text="你好", send=True, task_id="t_gate_wl",
+                db_path=db2, send_env_file=env2, connect_chat_fn=connect_spy,
+            )
+            self.assertEqual(code2, EXIT_BLOCKED_GATE)
+            self.assertFalse(out2["ok"])
+            self.assertFalse(out2["sent"])
+            self.assertFalse(out2["dry_run"])
+            self.assertIn("chat_not_in_whitelist:陌生人", out2["blocked_by"])
+            self.assertIsNone(runtime_ledger.get_action("t_gate_wl", "陌生人", "chat_send", db_path=db2))
+
+            # 3) Active rate-limit cooldown -> exit 5, dry_run=False, zero CDP
+            db3, env3 = self._init_env(root / "c3", allow_send=True)
+            rt_guards.record_rate_limit_cooldown("chat_send:rate_limited", db_path=db3)
+            out3, code3 = dchat.send_chat_message(
+                "示例好友", text="你好", send=True, task_id="t_gate_cd",
+                db_path=db3, send_env_file=env3, connect_chat_fn=connect_spy,
+            )
+            self.assertEqual(code3, EXIT_BLOCKED_GATE)
+            self.assertFalse(out3["ok"])
+            self.assertFalse(out3["sent"])
+            self.assertFalse(out3["dry_run"])
+            self.assertEqual(out3["error"], "rate_limit_cooldown_active")
+            self.assertTrue(any(str(b).startswith("rate_limit_cooldown:") for b in out3["blocked_by"]))
+
+            # 4) Emergency chat write fuse tripped -> exit 5, dry_run=False, zero CDP
+            db4, env4 = self._init_env(root / "c4", allow_send=True, extra_env="DOUYIN_BOT_FUSE_CHAT_1H=1\n")
+            rt_guards.record_write_fuse_event("chat_send", target_key="示例好友", db_path=db4)
+            out4, code4 = dchat.send_chat_message(
+                "示例好友", text="你好", send=True, task_id="t_gate_fuse",
+                db_path=db4, send_env_file=env4, connect_chat_fn=connect_spy,
+            )
+            self.assertEqual(code4, EXIT_BLOCKED_GATE)
+            self.assertFalse(out4["ok"])
+            self.assertFalse(out4["sent"])
+            self.assertFalse(out4["dry_run"])
+            self.assertEqual(out4["error"], "write_fuse_tripped")
+            self.assertTrue(any(str(b).startswith("write_fuse_tripped:chat:") for b in out4["blocked_by"]))
+
+            # 5) FSM PAUSED_FOR_HUMAN -> exit 3 (consistent with WriteWorkflowRunner), zero CDP
+            db5, env5 = self._init_env(root / "c5", allow_send=True)
+            rt_db.db_set_state("fsm_state", "PAUSED_FOR_HUMAN", db_path=db5)
+            out5, code5 = dchat.send_chat_message(
+                "示例好友", text="你好", send=True, task_id="t_gate_fsm",
+                db_path=db5, send_env_file=env5, connect_chat_fn=connect_spy,
+            )
+            self.assertEqual(code5, EXIT_CAPTCHA_OR_AUTH)
+            self.assertFalse(out5["ok"])
+            self.assertFalse(out5["sent"])
+            self.assertFalse(out5["dry_run"])
+            self.assertEqual(out5["error"], "fsm_paused_for_human")
+
+        connect_spy.assert_not_called()
+
+    def test_send_chat_message_sensitive_text_exit_2_zero_cdp(self):
+        connect_spy = mock.MagicMock(side_effect=AssertionError("sensitive text must never open CDP"))
+        with tempfile.TemporaryDirectory() as td:
+            db_path, env_path = self._init_env(Path(td), allow_send=True)
+            out, code = dchat.send_chat_message(
+                "示例好友",
+                text="password: secret123",
+                send=True,
+                task_id="t_sens_1",
+                db_path=db_path,
+                send_env_file=env_path,
+                connect_chat_fn=connect_spy,
+            )
+            self.assertEqual(code, EXIT_INVALID_ARG)
+            self.assertFalse(out["ok"])
+            self.assertFalse(out["sent"])
+            self.assertFalse(out["dry_run"])
+            self.assertEqual(out["error"], "sensitive_content_matched")
+            self.assertEqual(out["blocked_by"], ["sensitive_content_matched"])
+            self.assertIsNone(runtime_ledger.get_action("t_sens_1", "示例好友", "chat_send", db_path=db_path))
+
+            # Even when ALLOW_SEND=0, sensitive text fails fast with EXIT_INVALID_ARG (2)
+            env_path.write_text("DOUYIN_BOT_ALLOW_SEND=0\n", encoding="utf-8")
+            parser = self.ctl.build_parser()
+            buf = io.StringIO()
+            with mock.patch.object(self.ctl, "STATE_DB", db_path), \
+                 mock.patch.object(self.ctl, "SEND_ENV_FILE", env_path), \
+                 mock.patch.object(self.ctl, "connect_chat_hydrated", connect_spy), \
+                 mock.patch("sys.stdout", buf):
+                with self.assertRaises(SystemExit) as cm:
+                    self.ctl.cmd_reply(parser.parse_args(["say", "示例好友", "密码: 123456"]))
+            self.assertEqual(cm.exception.code, EXIT_INVALID_ARG)
+            cli_out = json.loads(buf.getvalue())
+            self.assertFalse(cli_out["ok"])
+            self.assertFalse(cli_out["dry_run"])
+            self.assertEqual(cli_out["error"], "sensitive_content_matched")
+        connect_spy.assert_not_called()
+
+    def test_chat_react_and_chat_recall_blocked_gates_exit_5_zero_cdp(self):
+        from douyin_bot.runtime import db as rt_db
+        from douyin_bot.runtime import guards as rt_guards
+
+        connect_spy = mock.MagicMock(side_effect=AssertionError("blocked gate must never open CDP"))
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cases = [
+                ("allow_send_0", False, ("示例好友",), "", None, None, EXIT_BLOCKED_GATE, "blocked_by_send_env"),
+                ("not_whitelisted", True, ("其他好友",), "", None, None, EXIT_BLOCKED_GATE, "chat_not_in_whitelist:示例好友"),
+                ("cooldown", True, ("示例好友",), "", "cooldown", None, EXIT_BLOCKED_GATE, "rate_limit_cooldown_active"),
+                ("write_fuse", True, ("示例好友",), "DOUYIN_BOT_FUSE_CHAT_1H=1\n", None, "fuse", EXIT_BLOCKED_GATE, "write_fuse_tripped"),
+                ("fsm_paused", True, ("示例好友",), "", "fsm", None, EXIT_CAPTCHA_OR_AUTH, "fsm_paused_for_human"),
+            ]
+            for label, allow_send, wl, extra_env, mode1, mode2, expected_code, expected_err in cases:
+                db_p, env_p = self._init_env(root / label, allow_send=allow_send, whitelist=wl, extra_env=extra_env)
+                if mode1 == "cooldown":
+                    rt_guards.record_rate_limit_cooldown("chat:rate_limited", db_path=db_p)
+                elif mode1 == "fsm":
+                    rt_db.db_set_state("fsm_state", "PAUSED_FOR_HUMAN", db_path=db_p)
+                if mode2 == "fuse":
+                    rt_guards.record_write_fuse_event("chat_react", target_key="示例好友", db_path=db_p)
+
+                out_r, code_r = dchat.run_chat_react(
+                    "示例好友", emoji_query="赞", send=True,
+                    db_path=db_p, send_env_file=env_p, connect_chat_fn=connect_spy,
+                )
+                self.assertEqual(code_r, expected_code, msg=f"chat_react {label}: {out_r}")
+                self.assertFalse(out_r["ok"], msg=label)
+                self.assertFalse(out_r["sent"], msg=label)
+                self.assertFalse(out_r["dry_run"], msg=label)
+                self.assertFalse(out_r["reacted"], msg=label)
+                self.assertEqual(out_r["error"], expected_err, msg=label)
+
+                out_rc, code_rc = dchat.run_chat_recall(
+                    "示例好友", target_query="last_me", send=True,
+                    db_path=db_p, send_env_file=env_p, connect_chat_fn=connect_spy,
+                )
+                self.assertEqual(code_rc, expected_code, msg=f"chat_recall {label}: {out_rc}")
+                self.assertFalse(out_rc["ok"], msg=label)
+                self.assertFalse(out_rc["sent"], msg=label)
+                self.assertFalse(out_rc["dry_run"], msg=label)
+                self.assertFalse(out_rc["recalled"], msg=label)
+                self.assertEqual(out_rc["error"], expected_err, msg=label)
+
+        connect_spy.assert_not_called()
+
+    def test_reply_chat_react_and_chat_recall_without_send_preserve_dry_run_exit_0(self):
+        with tempfile.TemporaryDirectory() as td:
+            db_path, env_path = self._init_env(Path(td), allow_send=False, whitelist=())
+            fake_health = {"logged_in": True, "captcha_detected": False, "url": "https://www.douyin.com/chat", "title": "陌生人"}
+
+            # 1) reply without --send -> dry-run exit 0
+            fake_cdp_reply = _FakeCDP(
+                eval_side_effects=[
+                    {"found": True, "focused": True, "clean_text": "", "center": {"x": 500, "y": 650}, "rect": {"x": 300, "y": 630, "width": 500, "height": 40}},
+                    {"found": True, "focused": True, "clean_text": "干跑预览"},
+                    True,
+                ],
+                call_responses={"Page.captureScreenshot": {"data": "ZmFrZQ=="}},
+            )
+            with mock.patch("douyin_bot.features.chat.actions.time.sleep", return_value=None):
+                out_rep, code_rep = dchat.send_chat_message(
+                    "陌生人", text="干跑预览", send=False,
+                    db_path=db_path, send_env_file=env_path,
+                    connect_chat_fn=lambda **_kw: (fake_cdp_reply, {"created": False}),
+                    health_check_fn=lambda _c: fake_health,
+                    ensure_open_fn=lambda _c, _name: {"ok": True, "already_open": True},
+                )
+            self.assertEqual(code_rep, EXIT_OK)
+            self.assertTrue(out_rep["ok"])
+            self.assertTrue(out_rep["dry_run"])
+            self.assertFalse(out_rep["sent"])
+            self.assertIn("missing_--send_flag", out_rep["blocked_by"])
+
+            # 2) chat-react without --send -> dry-run exit 0
+            fake_cdp_react = _FakeCDP()
+            with mock.patch("douyin_bot.features.chat.actions.react_to_message_in_open_chat", return_value={"ok": True, "reacted": False, "dry_run": True}):
+                out_re, code_re = dchat.run_chat_react(
+                    "陌生人", emoji_query="赞", send=False,
+                    db_path=db_path, send_env_file=env_path,
+                    connect_chat_fn=lambda **_kw: (fake_cdp_react, {"created": False}),
+                    health_check_fn=lambda _c: fake_health,
+                    ensure_open_fn=lambda _c, _name: {"ok": True, "already_open": True},
+                )
+            self.assertEqual(code_re, EXIT_OK)
+            self.assertTrue(out_re["ok"])
+            self.assertTrue(out_re["dry_run"])
+            self.assertFalse(out_re["sent"])
+
+            # 3) chat-recall without --send -> dry-run exit 0
+            fake_cdp_recall = _FakeCDP()
+            with mock.patch("douyin_bot.features.chat.actions.recall_message_in_open_chat", return_value={"ok": True, "recalled": False, "dry_run": True}):
+                out_rc, code_rc = dchat.run_chat_recall(
+                    "陌生人", target_query="last_me", send=False,
+                    db_path=db_path, send_env_file=env_path,
+                    connect_chat_fn=lambda **_kw: (fake_cdp_recall, {"created": False}),
+                    health_check_fn=lambda _c: fake_health,
+                    ensure_open_fn=lambda _c, _name: {"ok": True, "already_open": True},
+                )
+            self.assertEqual(code_rc, EXIT_OK)
+            self.assertTrue(out_rc["ok"])
+            self.assertTrue(out_rc["dry_run"])
+            self.assertFalse(out_rc["sent"])
 
 
 if __name__ == "__main__":
