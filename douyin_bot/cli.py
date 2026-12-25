@@ -13,6 +13,7 @@ import argparse
 import base64
 import contextlib
 import json
+import math
 import os
 import shlex
 import subprocess
@@ -38,10 +39,11 @@ from douyin_bot.features.chat import composer_ops as chat_composer  # noqa: E402
 from douyin_bot.features.chat import helpers as chat_helpers  # noqa: E402
 from douyin_bot.features.chat import inbox as chat_inbox  # noqa: E402
 from douyin_bot.runtime import cdp as cdp_rt  # noqa: E402
-from douyin_bot.runtime import config, db, guards, interact, safety  # noqa: E402
+from douyin_bot.runtime import config, db, guards, interact, lock, safety  # noqa: E402
 from douyin_bot.runtime.io_contract import (  # noqa: E402
     EXIT_CAPTCHA_OR_AUTH,
     EXIT_FAILED_DEFINITE,
+    EXIT_INVALID_ARG,
     maybe_prepare_json_output,
     sanitize_surrogates,
 )
@@ -715,6 +717,24 @@ def build_parser() -> argparse.ArgumentParser:
         default=False,
         help="用 <untrusted_douyin_content> 标签包裹评论/私信/文案等不可信外部 UGC 字段（防 AI Agent 间接提示词注入）",
     )
+    parser.add_argument(
+        "--no-lock",
+        action="store_true",
+        default=False,
+        help="跳过 CLI 进程内互斥锁（仅限只读诊断；写命令 say / --send 严禁使用）",
+    )
+    parser.add_argument(
+        "--lock-wait",
+        type=float,
+        default=60.0,
+        help="等待 CLI 互斥锁秒数（默认 60.0；0 表示非阻塞立即返回 lock_busy）",
+    )
+    parser.add_argument(
+        "--lock-timeout",
+        type=float,
+        default=180.0,
+        help="互斥锁元数据记录的超时秒数（默认 180.0）",
+    )
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     p_status = sub.add_parser("status", help="状态体检（默认检查 chat Tab，不新建标签；可选 --ensure-chat 自愈）")
@@ -864,7 +884,39 @@ def build_parser() -> argparse.ArgumentParser:
     p_fsm.add_argument("value", nargs="?", default="")
     p_fsm.set_defaults(fn=cmd_fsm)
 
+    # Support --no-lock / --lock-wait / --lock-timeout both before and after any subcommand
+    # without subparser defaults shadowing top-level flags.
+    for sp in sub.choices.values():
+        for flag, kw in (
+            ("--no-lock", {"action": "store_true", "default": argparse.SUPPRESS, "help": "跳过互斥锁（仅限只读诊断；写命令禁用）"}),
+            ("--lock-wait", {"type": float, "default": argparse.SUPPRESS, "help": "等待互斥锁秒数（默认 60.0；0=非阻塞）"}),
+            ("--lock-timeout", {"type": float, "default": argparse.SUPPRESS, "help": "互斥锁超时元数据秒数（默认 180.0）"}),
+        ):
+            existing = sp._option_string_actions.get(flag)
+            if existing is not None:
+                existing.default = argparse.SUPPRESS
+            else:
+                sp.add_argument(flag, **kw)
+
     return parser
+
+
+_LOCK_EXEMPT_COMMANDS = frozenset({"fsm", "ledger"})
+
+
+def _command_requires_lock(args: argparse.Namespace) -> bool:
+    """Return False only for pure-local zero-CDP commands (fsm, ledger, account reset)."""
+    cmd = str(getattr(args, "cmd", "") or "")
+    if cmd in _LOCK_EXEMPT_COMMANDS:
+        return False
+    if cmd == "account" and getattr(args, "action", "") == "reset":
+        return False
+    return True
+
+
+def _has_real_write_intent(args: argparse.Namespace) -> bool:
+    """Return True iff the invocation intends real browser/network writes (say or --send)."""
+    return str(getattr(args, "cmd", "") or "") == "say" or bool(getattr(args, "send", False))
 
 
 def main(argv: Optional[Sequence[str]] = None) -> None:
@@ -875,7 +927,46 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     handler = getattr(args, "fn", None) or getattr(args, "func", None)
     if handler is None:
         parser.error("No command handler registered")
-    handler(args)
+
+    cmd_name = str(getattr(args, "cmd", "") or "")
+    no_lock = bool(getattr(args, "no_lock", False))
+    if no_lock and _has_real_write_intent(args):
+        out_json(
+            {
+                "ok": False,
+                "error": "no_lock_forbidden_for_write",
+                "cmd": cmd_name,
+                "detail": "--no-lock is restricted to read-only diagnostics and is forbidden for write commands (say / --send).",
+            },
+            EXIT_INVALID_ARG,
+        )
+
+    if no_lock or not _command_requires_lock(args):
+        handler(args)
+        return
+
+    lock_wait = float(getattr(args, "lock_wait", 60.0))
+    lock_timeout = float(getattr(args, "lock_timeout", 180.0))
+    if not math.isfinite(lock_wait) or lock_wait < 0.0:
+        out_json({"ok": False, "error": f"invalid_lock_wait:{lock_wait}", "cmd": cmd_name}, EXIT_INVALID_ARG)
+    if not math.isfinite(lock_timeout) or lock_timeout < 0.0:
+        out_json({"ok": False, "error": f"invalid_lock_timeout:{lock_timeout}", "cmd": cmd_name}, EXIT_INVALID_ARG)
+
+    action_suffix = str(getattr(args, "action", "") or "") if cmd_name == "account" else ""
+    owner = f"{cmd_name}-{action_suffix}" if action_suffix else (cmd_name or "douyin-ctl")
+    cmd_summary = f"douyin-ctl {cmd_name} {action_suffix}".strip() if action_suffix else f"douyin-ctl {cmd_name}".strip()
+
+    try:
+        with lock.hold_file_lock(
+            owner=owner,
+            wait_sec=lock_wait,
+            timeout_sec=lock_timeout,
+            cmd_summary=cmd_summary,
+        ):
+            handler(args)
+    except lock.LockBusyError as exc:
+        print(str(exc), file=sys.stderr)
+        out_json(exc.payload, exc.exit_code)
 
 
 if __name__ == "__main__":

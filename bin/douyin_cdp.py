@@ -115,10 +115,14 @@ from douyin_bot.runtime.db import (  # noqa: E402, F401
     open_db,
 )
 from douyin_bot.runtime.lock import (  # noqa: E402, F401
+    LockBusyError,
     acquire_file_lock,
     ensure_locked,
     get_ancestor_pids,
+    hold_file_lock,
     is_already_under_lock,
+    read_lock_holder,
+    resolve_lockfile,
 )
 from douyin_bot.runtime.cdp import (  # noqa: E402, F401
     CDPClient,

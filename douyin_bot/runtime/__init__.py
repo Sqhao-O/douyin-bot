@@ -186,7 +186,16 @@ from .ledger import (
     release_for_retry_after_audit,
     resolve_task_id,
 )
-from .lock import acquire_file_lock, ensure_locked, get_ancestor_pids, is_already_under_lock
+from .lock import (
+    LockBusyError,
+    acquire_file_lock,
+    ensure_locked,
+    get_ancestor_pids,
+    hold_file_lock,
+    is_already_under_lock,
+    read_lock_holder,
+    resolve_lockfile,
+)
 from .network import (
     CDPNetworkTap,
     extract_request_params,

@@ -185,6 +185,250 @@ class TestMacOSAndPurePythonLockFallback(unittest.TestCase):
             finally:
                 held_fh.close()
 
+    def test_cli_in_process_lock_contention_pure_local_bypass_and_readonly_no_lock(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            lockfile = tmp / "patrol.lock"
+            state_dir = tmp / "state"
+            env = os.environ.copy()
+            env.pop("DOUYIN_BOT_LOCKED", None)
+            for leg in rt_config.LEGACY_LOCK_ENV_FLAGS:
+                env.pop(leg, None)
+            env["DOUYIN_BOT_LOCKFILE"] = str(lockfile)
+            env["DOUYIN_BOT_STATE_DIR"] = str(state_dir)
+
+            holder_code = (
+                "import sys\n"
+                f"sys.path.insert(0, {str(REPO_ROOT)!r})\n"
+                "from douyin_bot.runtime import lock\n"
+                f"with lock.hold_file_lock('feed', wait_sec=1.0, lockfile={str(lockfile)!r}, cmd_summary='douyin-ctl feed'):\n"
+                "    print('HELD', flush=True)\n"
+                "    sys.stdin.readline()\n"
+            )
+            holder = subprocess.Popen(
+                [sys.executable, "-W", "error::ResourceWarning", "-c", holder_code],
+                env=env,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                assert holder.stdout is not None and holder.stdin is not None
+                ready = holder.stdout.readline().strip()
+                if ready != "HELD":
+                    err_out = holder.stderr.read() if holder.stderr else ""
+                    self.fail(f"Expected HELD from holder, got {ready!r}; stderr={err_out}")
+
+                # 1. --lock-wait 0 -> immediate lock_busy JSON on stdout with holder.cmd & holder.started_at, exit 75
+                for argv in (
+                    ["check-inbox", "--lock-wait", "0"],
+                    ["--lock-wait", "0", "canary", "--suite", "core"],
+                    ["say", "示例好友", "测试", "--lock-wait", "0"],
+                    ["park-work", "--lock-wait", "0"],
+                ):
+                    p_busy = subprocess.run(
+                        [sys.executable, "-W", "error::ResourceWarning", str(BIN_DIR / "douyin-ctl.py"), *argv],
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        timeout=10,
+                    )
+                    self.assertEqual(p_busy.returncode, rt_io.EXIT_LOCK_BUSY, msg=(argv, p_busy.stderr))
+                    lines = [ln for ln in p_busy.stdout.splitlines() if ln.strip()]
+                    self.assertEqual(len(lines), 1, msg=p_busy.stdout)
+                    payload = json.loads(lines[0])
+                    self.assertFalse(payload["ok"])
+                    self.assertEqual(payload["error"], "lock_busy")
+                    self.assertEqual(payload["exit_code"], 75)
+                    self.assertIsInstance(payload["holder"], dict)
+                    self.assertEqual(payload["holder"]["cmd"], "douyin-ctl feed")
+                    self.assertTrue(payload["holder"]["started_at"])
+                    self.assertNotIn("ResourceWarning", p_busy.stderr)
+
+                # 2. --lock-wait 0.2 -> lock_wait_timeout JSON on stdout with holder metadata, exit 75
+                p_to = subprocess.run(
+                    [sys.executable, "-W", "error::ResourceWarning", "-m", "douyin_bot", "read-chat", "示例群聊", "--lock-wait", "0.2"],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                self.assertEqual(p_to.returncode, rt_io.EXIT_LOCK_BUSY, msg=p_to.stderr)
+                to_lines = [ln for ln in p_to.stdout.splitlines() if ln.strip()]
+                self.assertEqual(len(to_lines), 1)
+                to_payload = json.loads(to_lines[0])
+                self.assertFalse(to_payload["ok"])
+                self.assertEqual(to_payload["error"], "lock_wait_timeout")
+                self.assertEqual(to_payload["holder"]["cmd"], "douyin-ctl feed")
+                self.assertTrue(to_payload["holder"]["started_at"])
+                self.assertNotIn("ResourceWarning", p_to.stderr)
+
+                # 3. Pure local zero-CDP commands (fsm show, fsm clear-cooldown, account reset) bypass lock cleanly
+                for local_argv in (
+                    ["fsm", "show"],
+                    ["fsm", "clear-cooldown"],
+                    ["account", "reset"],
+                ):
+                    p_local = subprocess.run(
+                        [sys.executable, "-W", "error::ResourceWarning", str(BIN_DIR / "douyin-ctl.py"), *local_argv],
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        timeout=10,
+                    )
+                    self.assertEqual(p_local.returncode, 0, msg=(local_argv, p_local.stderr))
+                    self.assertTrue(json.loads(p_local.stdout.strip())["ok"], msg=local_argv)
+
+                # 4. --no-lock allowed on read-only commands (status / check-inbox / canary) even while lock is held
+                import io
+                from contextlib import redirect_stdout
+                with mock.patch.dict(os.environ, env, clear=False):
+                    for ro_argv, target_obj, attr_name in (
+                        (["status", "--no-lock"], pkg_cli, "cmd_status"),
+                        (["--no-lock", "check-inbox"], pkg_cli, "cmd_check_inbox"),
+                        (["canary", "--suite", "core", "--no-lock"], pkg_cli.canary_runner, "cmd_canary"),
+                    ):
+                        buf = io.StringIO()
+                        called = []
+                        def _ro_stub(_a, _c=called):
+                            _c.append(True)
+                            pkg_cli.out_json({"ok": True, "bypassed": True})
+                        with mock.patch.object(target_obj, attr_name, _ro_stub), redirect_stdout(buf):
+                            with self.assertRaises(SystemExit) as cm:
+                                pkg_cli.main(ro_argv)
+                        self.assertEqual(cm.exception.code, 0, msg=ro_argv)
+                        self.assertTrue(called, msg=ro_argv)
+                        self.assertTrue(json.loads(buf.getvalue().strip())["ok"])
+            finally:
+                if holder.stdin is not None:
+                    try:
+                        holder.stdin.write("release\n")
+                        holder.stdin.flush()
+                    except OSError:
+                        pass
+                    try:
+                        holder.stdin.close()
+                    except OSError:
+                        pass
+                try:
+                    holder.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    holder.kill()
+                    holder.wait(timeout=5)
+                if holder.stdout is not None:
+                    holder.stdout.close()
+                if holder.stderr is not None:
+                    err_txt = holder.stderr.read()
+                    holder.stderr.close()
+                    self.assertNotIn("ResourceWarning", err_txt)
+
+            # 5. Once holder releases, run-with-lock.sh -> child hold_file_lock re-enters via ancestor PID with zero deadlock
+            reenter_code = (
+                "import json, os, sys\n"
+                f"sys.path.insert(0, {str(REPO_ROOT)!r})\n"
+                "from douyin_bot.runtime import lock\n"
+                f"with lock.hold_file_lock('check-inbox', wait_sec=0.0, lockfile={str(lockfile)!r}) as info:\n"
+                "    print(json.dumps({'reentrant': info['reentrant'], 'env_flag': os.environ.get('DOUYIN_BOT_LOCKED')}))\n"
+            )
+            p_reenter = subprocess.run(
+                [
+                    "bash",
+                    str(BIN_DIR / "run-with-lock.sh"),
+                    "--wait",
+                    "2",
+                    "--owner",
+                    "outer-bash",
+                    "--",
+                    sys.executable,
+                    "-W",
+                    "error::ResourceWarning",
+                    "-c",
+                    reenter_code,
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(p_reenter.returncode, 0, msg=p_reenter.stderr)
+            re_payload = json.loads(p_reenter.stdout.strip())
+            self.assertTrue(re_payload["reentrant"])
+            self.assertEqual(re_payload["env_flag"], "1")
+            self.assertNotIn("ResourceWarning", p_reenter.stderr)
+
+    def test_cli_no_lock_rejected_on_say_and_every_send_write_command_with_zero_cdp(self):
+        import io
+        from contextlib import redirect_stdout
+
+        write_invocations = [
+            ["say", "示例好友", "测试消息", "--no-lock"],
+            ["--no-lock", "say", "示例好友", "测试消息"],
+            ["reply", "--chat", "示例好友", "--text", "测试", "--send", "--no-lock"],
+            ["--no-lock", "reply", "--chat", "示例好友", "--text", "测试", "--send"],
+            ["chat-react", "示例好友", "--emoji", "赞", "--send", "--no-lock"],
+            ["chat-recall", "示例好友", "--send", "--no-lock"],
+            ["like", "7000000000000000001", "--task-id", "t1", "--send", "--no-lock"],
+            ["favorite", "7000000000000000001", "--task-id", "t1", "--send", "--no-lock"],
+            ["comment-like", "7000000000000000001", "--cid", "7000000000000000101", "--task-id", "t1", "--send", "--no-lock"],
+            ["comment", "7000000000000000001", "好评", "--task-id", "t1", "--send", "--no-lock"],
+            ["follow", "MS4wLjABAAAA_test_user", "--task-id", "t1", "--send", "--no-lock"],
+            ["engage", "7000000000000000001", "--like", "--task-id", "t1", "--send", "--no-lock"],
+            ["share", "7000000000000000001", "--to", "测试好友", "--task-id", "t1", "--send", "--no-lock"],
+            ["--no-lock", "share", "7000000000000000001", "--to", "测试好友", "--task-id", "t1", "--send"],
+        ]
+
+        with mock.patch.object(rt_cdp, "CDPClient", side_effect=AssertionError("CDP must never be touched")), \
+             mock.patch.object(rt_cdp, "connect_tab", side_effect=AssertionError("CDP must never be touched")), \
+             mock.patch.object(rt_cdp, "connect_chat_hydrated", side_effect=AssertionError("CDP must never be touched")), \
+             mock.patch.object(rt_lock, "hold_file_lock", side_effect=AssertionError("lock must not be entered")):
+            for argv in write_invocations:
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    with self.assertRaises(SystemExit) as cm:
+                        pkg_cli.main(argv)
+                self.assertEqual(cm.exception.code, rt_io.EXIT_INVALID_ARG, msg=argv)
+                lines = [ln for ln in buf.getvalue().splitlines() if ln.strip()]
+                self.assertEqual(len(lines), 1, msg=(argv, buf.getvalue()))
+                payload = json.loads(lines[0])
+                self.assertFalse(payload["ok"], msg=argv)
+                self.assertEqual(payload["error"], "no_lock_forbidden_for_write", msg=argv)
+
+        # Also verify via real subprocess entrypoint `bin/douyin-ctl.py`
+        p_say = subprocess.run(
+            [sys.executable, "-W", "error::ResourceWarning", str(BIN_DIR / "douyin-ctl.py"), "say", "示例好友", "测试", "--no-lock"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(p_say.returncode, rt_io.EXIT_INVALID_ARG)
+        say_payload = json.loads(p_say.stdout.strip())
+        self.assertFalse(say_payload["ok"])
+        self.assertEqual(say_payload["error"], "no_lock_forbidden_for_write")
+        self.assertNotIn("ResourceWarning", p_say.stderr)
+
+        # Dry-run reply (without --send) with --no-lock IS allowed
+        buf_dry = io.StringIO()
+        called_dry = []
+        with mock.patch.object(pkg_cli, "cmd_reply", lambda _a: (called_dry.append(True), pkg_cli.out_json({"ok": True, "dry_run": True}))), \
+             redirect_stdout(buf_dry):
+            with self.assertRaises(SystemExit) as cm_dry:
+                pkg_cli.main(["reply", "--chat", "示例好友", "--text", "演练", "--no-lock"])
+        self.assertEqual(cm_dry.exception.code, 0)
+        self.assertTrue(called_dry)
+
+        # Negative --lock-wait / --lock-timeout rejected cleanly with exit 2
+        for bad_argv in (
+            ["status", "--lock-wait", "-1"],
+            ["status", "--lock-timeout", "-5"],
+        ):
+            buf_bad = io.StringIO()
+            with redirect_stdout(buf_bad):
+                with self.assertRaises(SystemExit) as cm_bad:
+                    pkg_cli.main(bad_argv)
+            self.assertEqual(cm_bad.exception.code, rt_io.EXIT_INVALID_ARG, msg=bad_argv)
+            self.assertFalse(json.loads(buf_bad.getvalue().strip())["ok"])
+
 
 class TestPackagingCliAndWheelFacadeBridge(unittest.TestCase):
     def test_cli_entrypoints_and_ctl_facade_patch_forwarding(self):
@@ -345,6 +589,10 @@ class TestSecurityGuardsLoopbackAndPromptInjection(unittest.TestCase):
                 with self.assertRaises(RuntimeError) as cm2:
                     rt_lock.acquire_file_lock(lock_target)
                 self.assertIn("WSL2", str(cm2.exception))
+                with self.assertRaises(RuntimeError) as cm3:
+                    with rt_lock.hold_file_lock(owner="status", lockfile=lock_target):
+                        pass
+                self.assertIn("WSL2", str(cm3.exception))
 
         with mock.patch.dict(os.environ, {"DOUYIN_BOT_WRAP_UNTRUSTED": "1"}):
             wrapped_digest = rt_io.maybe_prepare_json_output(
