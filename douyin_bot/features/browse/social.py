@@ -634,6 +634,45 @@ def run_follow(
         }, cdpmod.EXIT_RUNTIME_ERR
 
 
+_EXIT_CODE_SEVERITY: Dict[int, int] = {
+    cdpmod.EXIT_OK: 0,
+    cdpmod.EXIT_RUNTIME_ERR: 10,
+    cdpmod.EXIT_INVALID_ARG: 20,
+    cdpmod.EXIT_LOCK_BUSY: 25,
+    cdpmod.EXIT_FAILED_DEFINITE: 30,
+    cdpmod.EXIT_BLOCKED_GATE: 40,
+    cdpmod.EXIT_UNKNOWN_AUDIT: 50,
+    cdpmod.EXIT_CAPTCHA_OR_AUTH: 60,
+}
+
+
+def _exit_code_severity(code: int) -> int:
+    if code in _EXIT_CODE_SEVERITY:
+        return _EXIT_CODE_SEVERITY[code]
+    return 5 if code != cdpmod.EXIT_OK else 0
+
+
+def _select_worst_exit_code(*codes: int) -> int:
+    """Return the highest-severity exit code across multi-step engage sub-actions.
+
+    Severity priority:
+        EXIT_CAPTCHA_OR_AUTH (3) > EXIT_UNKNOWN_AUDIT (6) > EXIT_BLOCKED_GATE (5)
+        > EXIT_FAILED_DEFINITE (4) > EXIT_INVALID_ARG (2) > EXIT_RUNTIME_ERR (1)
+        > EXIT_OK (0).
+    """
+    worst = cdpmod.EXIT_OK
+    worst_rank = 0
+    for code in codes:
+        if code is None:
+            continue
+        code_i = int(code)
+        rank = _exit_code_severity(code_i)
+        if rank > worst_rank:
+            worst = code_i
+            worst_rank = rank
+    return worst
+
+
 def _extract_step_error_summary(step: str, code: int, res: Dict[str, Any]) -> Dict[str, Any]:
     return {
         "step": step,
@@ -743,6 +782,7 @@ def run_engage(
 
     results: Dict[str, Any] = {}
     errors: List[Dict[str, Any]] = []
+    primary_err: Optional[Dict[str, Any]] = None
     aborted_reason: Optional[str] = None
     worst_code = cdpmod.EXIT_OK
     no_park = bool(getattr(args, "no_park", False))
@@ -829,11 +869,14 @@ def run_engage(
 
             results[step] = {"exit_code": code, **res}
             if code != cdpmod.EXIT_OK or not res.get("ok"):
-                errors.append(_extract_step_error_summary(step, code, res))
-                worst_code = code if (worst_code == cdpmod.EXIT_OK and code != cdpmod.EXIT_OK) else worst_code
+                eff_code = code if code != cdpmod.EXIT_OK else cdpmod.EXIT_FAILED_DEFINITE
+                err_summary = _extract_step_error_summary(step, code, res)
+                errors.append(err_summary)
+                if primary_err is None or _exit_code_severity(eff_code) > _exit_code_severity(worst_code):
+                    primary_err = err_summary
+                worst_code = _select_worst_exit_code(worst_code, eff_code)
                 if code == cdpmod.EXIT_CAPTCHA_OR_AUTH:
                     aborted_reason = f"{step}_captcha_or_auth"
-                    worst_code = cdpmod.EXIT_CAPTCHA_OR_AUTH
                     _park_once()
                     break
                 if code == cdpmod.EXIT_BLOCKED_GATE and res.get("error") in (
@@ -842,7 +885,6 @@ def run_engage(
                     "write_fuse_tripped",
                 ):
                     aborted_reason = f"{step}_{res['error']}"
-                    worst_code = cdpmod.EXIT_BLOCKED_GATE
                     _park_once()
                     break
                 if res.get("rate_limited") or res.get("error_category") == "rate_limited":
@@ -858,8 +900,7 @@ def run_engage(
             except Exception:
                 pass
 
-    all_ok = (aborted_reason is None) and all(v.get("ok") for v in results.values())
-    primary_err = errors[0] if errors else None
+    all_ok = (aborted_reason is None) and (not errors) and all(v.get("ok") for v in results.values())
     detected_page_type = next(
         (str(v.get("page_type")) for v in results.values() if v.get("page_type")),
         (getattr(args, "type", "auto") if getattr(args, "type", "auto") != "auto" else None),
@@ -1005,6 +1046,7 @@ __all__ = [
     "_maybe_confirm_unfollow_dialog",
     "run_follow",
     "_extract_step_error_summary",
+    "_select_worst_exit_code",
     "run_engage",
     "_wrap_handler",
     "_follow_handler",

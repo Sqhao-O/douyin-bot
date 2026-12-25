@@ -728,6 +728,39 @@ class TestDouyinBrowsePure(unittest.TestCase):
         self.assertEqual(len(mc.submit_requests), 1)
         self.assertIn("r2", mc.finished)
 
+    def test_select_worst_exit_code_severity_order(self):
+        """Issue #20: strict severity ordering 3 > 6 > 5 > 4 > 2 > 1 > 0, never dropping non-zero to 0."""
+        self.assertEqual(dbrowse._select_worst_exit_code(), cdpmod.EXIT_OK)
+        self.assertEqual(dbrowse._select_worst_exit_code(cdpmod.EXIT_OK, cdpmod.EXIT_OK), cdpmod.EXIT_OK)
+
+        ordered_desc = [
+            cdpmod.EXIT_CAPTCHA_OR_AUTH,   # 3
+            cdpmod.EXIT_UNKNOWN_AUDIT,     # 6
+            cdpmod.EXIT_BLOCKED_GATE,      # 5
+            cdpmod.EXIT_FAILED_DEFINITE,   # 4
+            cdpmod.EXIT_INVALID_ARG,       # 2
+            cdpmod.EXIT_RUNTIME_ERR,       # 1
+            cdpmod.EXIT_OK,                # 0
+        ]
+        for i, higher in enumerate(ordered_desc):
+            for lower in ordered_desc[i + 1:]:
+                self.assertEqual(dbrowse._select_worst_exit_code(lower, higher), higher, msg=f"({lower}, {higher})")
+                self.assertEqual(dbrowse._select_worst_exit_code(higher, lower), higher, msg=f"({higher}, {lower})")
+
+        # Multi-code aggregation regardless of order
+        self.assertEqual(dbrowse._select_worst_exit_code(0, 1, 2, 4, 5, 6), cdpmod.EXIT_UNKNOWN_AUDIT)
+        self.assertEqual(dbrowse._select_worst_exit_code(4, 6, 3, 5), cdpmod.EXIT_CAPTCHA_OR_AUTH)
+
+        # Unexpected non-zero codes (e.g. EXIT_LOCK_BUSY=75 or unknown 99) never drop to EXIT_OK
+        self.assertEqual(dbrowse._select_worst_exit_code(cdpmod.EXIT_OK, cdpmod.EXIT_LOCK_BUSY), cdpmod.EXIT_LOCK_BUSY)
+        self.assertEqual(dbrowse._select_worst_exit_code(cdpmod.EXIT_LOCK_BUSY, cdpmod.EXIT_OK), cdpmod.EXIT_LOCK_BUSY)
+        self.assertEqual(dbrowse._select_worst_exit_code(cdpmod.EXIT_LOCK_BUSY, cdpmod.EXIT_FAILED_DEFINITE), cdpmod.EXIT_FAILED_DEFINITE)
+        self.assertEqual(dbrowse._select_worst_exit_code(cdpmod.EXIT_LOCK_BUSY, cdpmod.EXIT_UNKNOWN_AUDIT), cdpmod.EXIT_UNKNOWN_AUDIT)
+        self.assertEqual(dbrowse._select_worst_exit_code(cdpmod.EXIT_OK, 99), 99)
+        self.assertEqual(dbrowse._select_worst_exit_code(99, cdpmod.EXIT_OK), 99)
+        self.assertEqual(dbrowse._select_worst_exit_code(99, cdpmod.EXIT_FAILED_DEFINITE), cdpmod.EXIT_FAILED_DEFINITE)
+        self.assertEqual(dbrowse._select_worst_exit_code(99, cdpmod.EXIT_UNKNOWN_AUDIT), cdpmod.EXIT_UNKNOWN_AUDIT)
+
 
 class _FakeCDPClient:
     def __init__(self, url: str, target_id: str = "T_WORK"):
@@ -1540,6 +1573,217 @@ class TestDouyinBrowseWorkflows(unittest.TestCase):
         self.assertIs(shared_seen[0][1], shared_seen[1][1])
         self.assertIs(shared_seen[1][1], shared_seen[2][1])
         self.assertTrue(all(np is True for _, _, np in shared_seen))
+
+    def test_engage_multi_step_worst_exit_code_matrix(self):
+        """Issue #20: multi-step engage aggregates exit codes by severity priority and aligns primary error fields."""
+        def _make_args(**overrides):
+            base = dict(
+                target="7000000000000000001",
+                like=True, favorite=False, comment="测试多步退出码聚合",
+                task_id="t_matrix", type="auto", dedupe="same-text", author="示例账号",
+                audit_retry=False, max_attempts=2, screenshot="none",
+                reuse_if_loaded=False, no_park=False, send=False, dry_run=True,
+            )
+            base.update(overrides)
+            return argparse.Namespace(**base)
+
+        # 1. like=4 (FAILED_DEFINITE) + comment=6 (UNKNOWN_NEED_AUDIT) -> MUST return 6 with comment as primary error
+        like_4 = (
+            {
+                "ok": False,
+                "error": "like_button_not_found",
+                "error_code": 4001,
+                "error_category": "target_missing",
+                "human_message": "未找到点赞按钮",
+                "retryable": True,
+                "page_type": "video",
+            },
+            cdpmod.EXIT_FAILED_DEFINITE,
+        )
+        comment_6 = (
+            {
+                "ok": False,
+                "error": "comment_verify_timeout",
+                "error_code": None,
+                "error_category": "unknown",
+                "human_message": "评论提交后未在限定时间内确认，请先只读审计",
+                "retryable": False,
+                "page_type": "video",
+            },
+            cdpmod.EXIT_UNKNOWN_AUDIT,
+        )
+        with mock.patch.object(dbrowse.dr, "run_react", side_effect=lambda act, ns: like_4), \
+             mock.patch.object(dbrowse.dc, "run_comment", side_effect=lambda ns: comment_6), \
+             mock.patch.object(dbrowse.cdpmod, "human_pause", return_value=0.0):
+            res_46, code_46 = dbrowse.run_engage(_make_args())
+        self.assertEqual(code_46, cdpmod.EXIT_UNKNOWN_AUDIT)
+        self.assertFalse(res_46["ok"])
+        self.assertEqual(res_46["error_code"], None)
+        self.assertEqual(res_46["error_category"], "unknown")
+        self.assertIn("只读审计", res_46["human_message"])
+        self.assertFalse(res_46["retryable"])
+        self.assertEqual([e["step"] for e in res_46["errors"]], ["like", "comment"])
+        self.assertEqual(res_46["results"]["like"]["exit_code"], cdpmod.EXIT_FAILED_DEFINITE)
+        self.assertEqual(res_46["results"]["comment"]["exit_code"], cdpmod.EXIT_UNKNOWN_AUDIT)
+
+        # 2. like=4 + comment=5 (BLOCKED_GATE) -> MUST return 5 with comment as primary error
+        comment_5 = (
+            {
+                "ok": False,
+                "error": "blocked_by_ledger_state",
+                "error_code": 5001,
+                "error_category": "blocked_gate",
+                "human_message": "账本状态阻塞本次评论",
+                "retryable": False,
+                "page_type": "video",
+            },
+            cdpmod.EXIT_BLOCKED_GATE,
+        )
+        with mock.patch.object(dbrowse.dr, "run_react", side_effect=lambda act, ns: like_4), \
+             mock.patch.object(dbrowse.dc, "run_comment", side_effect=lambda ns: comment_5), \
+             mock.patch.object(dbrowse.cdpmod, "human_pause", return_value=0.0):
+            res_45, code_45 = dbrowse.run_engage(_make_args())
+        self.assertEqual(code_45, cdpmod.EXIT_BLOCKED_GATE)
+        self.assertFalse(res_45["ok"])
+        self.assertEqual(res_45["error_code"], 5001)
+        self.assertEqual(res_45["error_category"], "blocked_gate")
+        self.assertIn("账本状态阻塞", res_45["human_message"])
+        self.assertFalse(res_45["retryable"])
+        self.assertEqual([e["step"] for e in res_45["errors"]], ["like", "comment"])
+
+        # 3. like=6 (UNKNOWN_NEED_AUDIT) + comment=4 (FAILED_DEFINITE) -> MUST stay 6 with like as primary error
+        like_6 = (
+            {
+                "ok": False,
+                "error": "like_verify_timeout",
+                "error_code": 6001,
+                "error_category": "unknown",
+                "human_message": "点赞结果待核验",
+                "retryable": False,
+                "page_type": "video",
+            },
+            cdpmod.EXIT_UNKNOWN_AUDIT,
+        )
+        comment_4 = (
+            {
+                "ok": False,
+                "error": "comment_rejected",
+                "error_code": 3002123,
+                "error_category": "permission_denied",
+                "human_message": "作者限制评论",
+                "retryable": False,
+                "page_type": "video",
+            },
+            cdpmod.EXIT_FAILED_DEFINITE,
+        )
+        with mock.patch.object(dbrowse.dr, "run_react", side_effect=lambda act, ns: like_6), \
+             mock.patch.object(dbrowse.dc, "run_comment", side_effect=lambda ns: comment_4), \
+             mock.patch.object(dbrowse.cdpmod, "human_pause", return_value=0.0):
+            res_64, code_64 = dbrowse.run_engage(_make_args())
+        self.assertEqual(code_64, cdpmod.EXIT_UNKNOWN_AUDIT)
+        self.assertFalse(res_64["ok"])
+        self.assertEqual(res_64["error_code"], 6001)
+        self.assertEqual(res_64["error_category"], "unknown")
+        self.assertIn("点赞结果待核验", res_64["human_message"])
+        self.assertEqual([e["step"] for e in res_64["errors"]], ["like", "comment"])
+
+        # 4. like=6 + favorite=5 (write_fuse_tripped hard gate) + comment(skipped) -> aborts & parks, MUST keep 6 (never downgrade 6 to 5)
+        parked_65 = []
+        comment_called_65 = []
+        def fake_react_65(act, ns):
+            if act == "like":
+                return like_6
+            return (
+                {
+                    "ok": False,
+                    "error": "write_fuse_tripped",
+                    "error_code": None,
+                    "error_category": "write_fuse",
+                    "human_message": "写熔断已触发",
+                    "retryable": False,
+                },
+                cdpmod.EXIT_BLOCKED_GATE,
+            )
+        fake_park_cdp = _FakeCDPClient("https://www.douyin.com/video/7000000000000000001", target_id="T_PARK_65")
+        with mock.patch.object(dbrowse.dr, "run_react", side_effect=fake_react_65), \
+             mock.patch.object(dbrowse.dc, "run_comment", side_effect=lambda ns: comment_called_65.append(True) or ({"ok": True}, 0)), \
+             mock.patch.object(dbrowse.cdpmod, "get_work_tab", return_value={"id": "T_PARK_65", "url": fake_park_cdp.url, "webSocketDebuggerUrl": "ws://mock"}), \
+             mock.patch.object(dbrowse.cdpmod, "CDPClient", return_value=fake_park_cdp), \
+             mock.patch.object(dbrowse.cdpmod, "park_work_and_refocus_chat", side_effect=lambda c, tid: parked_65.append(tid) or {"parked": True}), \
+             mock.patch.object(dbrowse.cdpmod, "human_pause", return_value=0.0):
+            res_65, code_65 = dbrowse.run_engage(_make_args(favorite=True))
+        self.assertEqual(code_65, cdpmod.EXIT_UNKNOWN_AUDIT)
+        self.assertEqual(res_65["aborted_reason"], "favorite_write_fuse_tripped")
+        self.assertEqual(comment_called_65, [])
+        self.assertEqual(parked_65, ["T_PARK_65"])
+        self.assertEqual(res_65["error_code"], 6001)
+        self.assertIn("点赞结果待核验", res_65["human_message"])
+
+        # 5. like=4 + favorite=3 (CAPTCHA_OR_AUTH) + comment(skipped) -> immediate abort & park, returns 3 with favorite as primary error
+        parked_43 = []
+        comment_called_43 = []
+        def fake_react_43(act, ns):
+            if act == "like":
+                return like_4
+            return (
+                {
+                    "ok": False,
+                    "error": "captcha_detected",
+                    "error_code": 3001,
+                    "error_category": "captcha_required",
+                    "human_message": "触发安全验证，请人工接管",
+                    "retryable": False,
+                },
+                cdpmod.EXIT_CAPTCHA_OR_AUTH,
+            )
+        fake_park_cdp_43 = _FakeCDPClient("https://www.douyin.com/video/7000000000000000001", target_id="T_PARK_43")
+        with mock.patch.object(dbrowse.dr, "run_react", side_effect=fake_react_43), \
+             mock.patch.object(dbrowse.dc, "run_comment", side_effect=lambda ns: comment_called_43.append(True) or ({"ok": True}, 0)), \
+             mock.patch.object(dbrowse.cdpmod, "get_work_tab", return_value={"id": "T_PARK_43", "url": fake_park_cdp_43.url, "webSocketDebuggerUrl": "ws://mock"}), \
+             mock.patch.object(dbrowse.cdpmod, "CDPClient", return_value=fake_park_cdp_43), \
+             mock.patch.object(dbrowse.cdpmod, "park_work_and_refocus_chat", side_effect=lambda c, tid: parked_43.append(tid) or {"parked": True}), \
+             mock.patch.object(dbrowse.cdpmod, "human_pause", return_value=0.0):
+            res_43, code_43 = dbrowse.run_engage(_make_args(favorite=True))
+        self.assertEqual(code_43, cdpmod.EXIT_CAPTCHA_OR_AUTH)
+        self.assertFalse(res_43["ok"])
+        self.assertEqual(res_43["aborted_reason"], "favorite_captcha_or_auth")
+        self.assertEqual(comment_called_43, [])
+        self.assertEqual(parked_43, ["T_PARK_43"])
+        self.assertEqual(res_43["error_code"], 3001)
+        self.assertEqual(res_43["error_category"], "captcha_required")
+        self.assertIn("安全验证", res_43["human_message"])
+        self.assertFalse(res_43["retryable"])
+        self.assertEqual([e["step"] for e in res_43["errors"]], ["like", "favorite"])
+
+        # 6. like=0 (ok=True) + comment=0 (ok=True) -> clean success 0
+        with mock.patch.object(dbrowse.dr, "run_react", side_effect=lambda act, ns: ({"ok": True, "page_type": "video"}, cdpmod.EXIT_OK)), \
+             mock.patch.object(dbrowse.dc, "run_comment", side_effect=lambda ns: ({"ok": True, "page_type": "video"}, cdpmod.EXIT_OK)), \
+             mock.patch.object(dbrowse.cdpmod, "human_pause", return_value=0.0):
+            res_00, code_00 = dbrowse.run_engage(_make_args())
+        self.assertEqual(code_00, cdpmod.EXIT_OK)
+        self.assertTrue(res_00["ok"])
+        self.assertEqual(res_00["errors"], [])
+        self.assertIsNone(res_00["error_code"])
+        self.assertIsNone(res_00["error_category"])
+        self.assertEqual(res_00["human_message"], "")
+
+        # 7. Step returns code=0 with ok=False -> MUST NOT return EXIT_OK; escalates to non-zero (4) or higher step (6)
+        soft_fail_0 = ({"ok": False, "error": "soft_fail", "error_category": "unknown", "human_message": "隐性失败"}, cdpmod.EXIT_OK)
+        with mock.patch.object(dbrowse.dr, "run_react", side_effect=lambda act, ns: soft_fail_0), \
+             mock.patch.object(dbrowse.dc, "run_comment", side_effect=lambda ns: ({"ok": True}, cdpmod.EXIT_OK)), \
+             mock.patch.object(dbrowse.cdpmod, "human_pause", return_value=0.0):
+            res_0f, code_0f = dbrowse.run_engage(_make_args())
+        self.assertEqual(code_0f, cdpmod.EXIT_FAILED_DEFINITE)
+        self.assertFalse(res_0f["ok"])
+        self.assertEqual(res_0f["human_message"], "隐性失败")
+
+        with mock.patch.object(dbrowse.dr, "run_react", side_effect=lambda act, ns: soft_fail_0), \
+             mock.patch.object(dbrowse.dc, "run_comment", side_effect=lambda ns: comment_6), \
+             mock.patch.object(dbrowse.cdpmod, "human_pause", return_value=0.0):
+            res_0f6, code_0f6 = dbrowse.run_engage(_make_args())
+        self.assertEqual(code_0f6, cdpmod.EXIT_UNKNOWN_AUDIT)
+        self.assertFalse(res_0f6["ok"])
+        self.assertIn("只读审计", res_0f6["human_message"])
 
     def test_cli_subparser_registration(self):
         parser = argparse.ArgumentParser()
