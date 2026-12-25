@@ -57,6 +57,7 @@ from .helpers import (
 )
 from .inbox import _default_health_check, ensure_conversation_open
 from .messages import (
+    _REACT_REJECT_TOAST_RE,
     _RECALL_REJECT_TOAST_RE,
     _is_msg_recalled,
     _probe_recall_notice,
@@ -823,8 +824,27 @@ def run_chat_react(
         chat_ensured = ensured or {}
         return c
 
+    def _audit_remote(ctx: WriteWorkflowContext) -> Dict[str, Any]:
+        # Emoji reaction is a toggle action: without authoritative per-user ownership evidence proving
+        # OUR reaction is absent vs present on the target message, blind retry risks toggling off an
+        # already-applied reaction. Fail closed (UNKNOWN_NEED_AUDIT, exit 6) until manual ledger resolve.
+        q_clean = str(target_query or "").strip()
+        explicit_query_mid = q_clean if re.fullmatch(r"\d{15,22}", q_clean) else ""
+        existing_cid = str((ctx.existing_ledger_row or {}).get("cid") or "").strip()
+        audit_mid = explicit_query_mid or existing_cid
+        return {
+            "error": "audit_inconclusive_reaction_toggle_unsafe",
+            "detail": (
+                "cannot safely prove own emoji reaction absent on target message without risking "
+                "toggling off an already-applied reaction; inspect chat and resolve via `douyin-ctl ledger resolve`"
+            ),
+            "target_mid": audit_mid,
+            "exit_code": EXIT_UNKNOWN_AUDIT,
+        }
+
     def _locate(ctx: WriteWorkflowContext) -> Dict[str, Any]:
-        opened = _ensure_open(ctx.cdp, chat)
+        opened = ctx.extra.get("opened") or _ensure_open(ctx.cdp, chat)
+        ctx.extra["opened"] = opened
         if not opened.get("ok"):
             d = {} if "diag_screenshot" in opened else diag.capture_failure_diag(ctx.cdp, "chat_react_open_failed", hint={"chat": chat})
             return {
@@ -841,25 +861,96 @@ def run_chat_react(
 
     def _dispatch(ctx: WriteWorkflowContext) -> Dict[str, Any]:
         res = react_to_message_in_open_chat(ctx.cdp, chat_name=chat, target_query=target_query, emoji_query=emoji_query, dry_run=False)
-        dispatched = bool(res.get("ok") or res.get("reacted"))
+        if "dispatched" in res:
+            dispatched = bool(res.get("dispatched"))
+        else:
+            dispatched = bool(res.get("ok") or res.get("reacted"))
         if not dispatched and not res.get("ok") and "diag_screenshot" not in res:
             res.update(diag.capture_failure_diag(ctx.cdp, "chat_react_failed", hint={"chat": chat, "error": res.get("error", "")}))
+        if not dispatched:
+            db.log_event("WARN", "chat_react", f"chat={chat} target={target_query} emoji={emoji_query} ok=False err={res.get('error', '')}", db_path=ctx.db_path)
         return {"dispatched": dispatched, "error": res.get("error"), "skip_diag": True, "res": res, "payload": res}
 
     def _verify(ctx: WriteWorkflowContext, disp: Dict[str, Any]) -> Dict[str, Any]:
         res = dict(disp.get("res") or {})
-        ok = bool(res.get("ok"))
-        toast = "" if ok else safety.capture_visible_toast(ctx.cdp)
-        is_rl = bool(toast and safety.RATE_LIMIT_MSG_RE.search(toast))
-        if not ok and "diag_screenshot" not in res:
-            res.update(diag.capture_failure_diag(ctx.cdp, "chat_react_failed", hint={"chat": chat, "error": res.get("error", "")}))
-        db.log_event("INFO" if ok else "WARN", "chat_react", f"chat={chat} target={target_query} emoji={emoji_query} ok={ok}", db_path=ctx.db_path)
+        ok = bool(res.get("ok") and res.get("verified", res.get("ok")) and res.get("reacted", res.get("ok")))
+        target_mid = str(res.get("target_mid") or res.get("target_msg_id") or "").strip() or None
+        toast = str(res.get("toast_text") or "").strip()
+        if not ok and not toast:
+            toast = safety.capture_visible_toast(ctx.cdp)
+            if toast:
+                res["toast_text"] = toast
+
+        toast_cls = errors.classify_toast(toast, domain="chat") if toast else {}
+        is_cap = bool(res.get("captcha_or_auth") or toast_cls.get("pause_for_human"))
+        is_rl = bool(
+            res.get("rate_limited")
+            or toast_cls.get("is_rate_limited")
+            or (toast and safety.RATE_LIMIT_MSG_RE.search(toast))
+        )
+        explicit_reject = bool(
+            not ok
+            and not is_cap
+            and (
+                res.get("rejected")
+                or is_rl
+                or toast_cls.get("is_definite_failure")
+                or (toast and _REACT_REJECT_TOAST_RE.search(toast))
+            )
+        )
+
+        if ok:
+            status = ledger.STATUS_CONFIRMED
+            detail = f"reacted:{target_mid}" if target_mid else "reacted"
+            err_code = ""
+            exit_code = EXIT_OK
+        elif is_cap:
+            status = ledger.STATUS_UNKNOWN_NEED_AUDIT
+            detail = str(res.get("error") or f"react_captcha_or_auth:{toast[:120]}")
+            err_code = str(res.get("error") or "react_captcha_or_auth")
+            exit_code = EXIT_CAPTCHA_OR_AUTH
+        elif explicit_reject:
+            status = ledger.STATUS_FAILED_DEFINITE
+            detail = str(
+                res.get("reject_reason")
+                or res.get("error")
+                or (f"react_rejected_toast:{toast[:120]}" if toast else "react_rejected")
+            )
+            err_code = str(res.get("reject_reason") or res.get("error") or "react_rejected")
+            exit_code = EXIT_FAILED_DEFINITE
+        else:
+            status = ledger.STATUS_UNKNOWN_NEED_AUDIT
+            detail = str(res.get("error") or "react_verify_unconfirmed")
+            err_code = str(res.get("error") or "react_verify_unconfirmed")
+            exit_code = EXIT_UNKNOWN_AUDIT
+
+        res["ok"] = bool(ok)
+        res["reacted"] = bool(ok)
+        res["verified"] = bool(ok)
+        res["rejected"] = bool(explicit_reject)
+        if target_mid:
+            res.setdefault("target_mid", target_mid)
+            res.setdefault("target_msg_id", target_mid)
+
+        if not ok and not is_cap and "diag_screenshot" not in res:
+            res.update(diag.capture_failure_diag(ctx.cdp, "chat_react_failed", hint={"chat": chat, "error": err_code}))
+        db.log_event(
+            "INFO" if ok else "WARN",
+            "chat_react",
+            f"chat={chat} target={target_query} emoji={emoji_query} status={status} ok={ok} mid={target_mid or ''} err={err_code}",
+            db_path=ctx.db_path,
+        )
         return {
-            "status": ledger.STATUS_CONFIRMED if ok else ledger.STATUS_FAILED_DEFINITE,
-            "detail": "reacted" if ok else str(res.get("error") or "chat_react_failed"),
-            "error": res.get("error") or "chat_react_failed",
+            "status": status,
+            "cid": target_mid,
+            "detail": detail[:500],
+            "error": err_code or "chat_react_failed",
+            "captcha_or_auth": is_cap,
+            "pause_action": "chat_react_captcha_or_auth",
+            "pause_detail": f"action=chat_react target={chat}:{target_query}:{emoji_query} toast={toast[:120]}",
             "rate_limited": is_rl,
-            "cooldown_reason": f"chat_react:{toast}" if is_rl else "",
+            "cooldown_reason": f"chat_react:{toast or err_code}" if is_rl else "",
+            "exit_code": exit_code,
             "skip_diag": True,
             "payload": res,
         }
@@ -868,7 +959,7 @@ def run_chat_react(
         payload["chat"] = chat
         payload["chat_tab_created"] = bool(chat_ensured.get("created", False))
         _normalize_gate_block_payload(ctx, payload, code)
-        if "reacted" not in payload and code in (EXIT_BLOCKED_GATE, EXIT_CAPTCHA_OR_AUTH):
+        if "reacted" not in payload and code != EXIT_OK:
             payload["reacted"] = False
         return payload, code
 
@@ -892,6 +983,7 @@ def run_chat_react(
     return wf.run(
         open_session=_open_session,
         safety_check=lambda ctx: _check_chat_tab_safety(ctx, health_check_fn),
+        audit_remote=_audit_remote,
         locate_and_prepare=_locate,
         dispatch=_dispatch,
         verify=_verify,

@@ -326,10 +326,113 @@ _CHECK_POST_REACT_JS = (
   const pop = findMenuPopover();
   const menuOpen = Boolean(pop);
   const box = document.querySelector('[' + attr + '="' + nonce.replace(/"/g, "") + '"]');
-  const hasBadge = Boolean(
-    box && box.querySelector('[class*="property"], [class*="Property"], [class*="reaction"], [class*="Reaction"], [class*="emojiLike"], [class*="EmojiReply"]')
-  );
-  return { menu_open: menuOpen, has_reaction_badge: hasBadge };
+  if (!box) {
+    return {
+      menu_open: menuOpen,
+      has_reaction_badge: false,
+      badge_count: 0,
+      badge_text: ""
+    };
+  }
+  const BADGE_SEL = '[class*="property"], [class*="Property"], [class*="reaction"], [class*="Reaction"], [class*="emojiLike"], [class*="EmojiReply"]';
+  const isBadgeVis = (el) => {
+    if (!el) return false;
+    if (pop && typeof pop.contains === "function" && pop.contains(el)) return false;
+    try {
+      const cs = typeof getComputedStyle === "function" ? getComputedStyle(el) : (el.style || {});
+      if (cs.display === "none" || cs.visibility === "hidden") return false;
+      const op = cs.opacity === "" || cs.opacity === undefined ? 1 : parseFloat(cs.opacity);
+      if (!Number.isNaN(op) && op <= 0) return false;
+    } catch (_) {}
+    if (typeof el.getBoundingClientRect === "function") {
+      const r = el.getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0) return false;
+    }
+    return true;
+  };
+  let rawNodes = [];
+  if (typeof box.querySelectorAll === "function") {
+    rawNodes = Array.from(box.querySelectorAll(BADGE_SEL)).filter(isBadgeVis);
+  } else if (typeof box.querySelector === "function") {
+    const one = box.querySelector(BADGE_SEL);
+    if (one && isBadgeVis(one)) rawNodes = [one];
+  }
+  if (!rawNodes.length) {
+    return {
+      menu_open: menuOpen,
+      has_reaction_badge: false,
+      badge_count: 0,
+      badge_text: ""
+    };
+  }
+  const roots = rawNodes.filter(n => !rawNodes.some(other => other !== n && typeof other.contains === "function" && other.contains(n)));
+  const leaves = rawNodes.filter(n => !rawNodes.some(other => other !== n && typeof n.contains === "function" && n.contains(other)));
+
+  const parts = [];
+  let imgCount = 0;
+  let numSum = 0;
+  for (const root of roots) {
+    const imgs = [];
+    if (root.tagName === "IMG") {
+      imgs.push(root);
+    } else if (typeof root.querySelectorAll === "function") {
+      for (const img of Array.from(root.querySelectorAll("img"))) {
+        if (isBadgeVis(img)) imgs.push(img);
+      }
+    }
+    imgCount += imgs.length;
+
+    const imgLabels = [];
+    for (const img of imgs) {
+      const lbl = String(
+        (typeof img.getAttribute === "function" && (img.getAttribute("title") || img.getAttribute("alt") || img.getAttribute("aria-label"))) ||
+        img.title ||
+        img.alt ||
+        ""
+      ).trim();
+      if (lbl) {
+        imgLabels.push(lbl);
+      } else {
+        const src = String((typeof img.getAttribute === "function" && img.getAttribute("src")) || img.src || "")
+          .split("?")[0]
+          .split("/")
+          .pop() || "img";
+        imgLabels.push("[img:" + src.slice(-32) + "]");
+      }
+    }
+
+    const txt = String(root.innerText !== undefined ? root.innerText : (root.textContent || "")).replace(/\\s+/g, " ").trim();
+    if (typeof root.querySelectorAll === "function") {
+      const textLeaves = Array.from(root.querySelectorAll("*")).filter(n => {
+        if (!isBadgeVis(n)) return false;
+        if (n.children && n.children.length > 0) return false;
+        const nt = String(n.innerText !== undefined ? n.innerText : (n.textContent || "")).trim();
+        return /^[1-9]\\d{0,3}$/.test(nt);
+      });
+      for (const tn of textLeaves) {
+        numSum += parseInt(String(tn.innerText !== undefined ? tn.innerText : (tn.textContent || "")).trim(), 10) || 0;
+      }
+    } else if (/^[1-9]\\d{0,3}$/.test(txt)) {
+      numSum += parseInt(txt, 10) || 0;
+    }
+
+    const pieceParts = [];
+    for (const lbl of imgLabels) {
+      if (!txt || !txt.includes(lbl)) pieceParts.push(lbl);
+    }
+    if (txt) pieceParts.push(txt);
+    const piece = pieceParts.join(" ").trim();
+    if (piece) parts.push(piece);
+  }
+
+  const badgeCount = Math.max(roots.length, leaves.length, imgCount, numSum);
+  const badgeText = parts.join(" | ").slice(0, 200);
+  return {
+    menu_open: menuOpen,
+    has_reaction_badge: badgeCount > 0,
+    badge_count: badgeCount,
+    badge_text: badgeText
+  };
 })"""
 )
 
@@ -400,6 +503,12 @@ _CHECK_RECALL_NOTICE_JS = """(function() {
   };
 })"""
 
+_REACT_REJECT_TOAST_RE = re.compile(
+    r"回应失败|表态失败|点赞失败|操作失败|无法回应|不能回应|不可回应|"
+    r"不支持(?:表情)?回应|暂不支持(?:表情)?回应|消息已撤回|消息不存在",
+    re.IGNORECASE,
+)
+
 _RECALL_REJECT_TOAST_RE = re.compile(
     r"超过\s*\d+\s*分钟.*撤回|"
     r"(?:已超时|超时).*(?:无法|不能|不可).*撤回|"
@@ -407,6 +516,166 @@ _RECALL_REJECT_TOAST_RE = re.compile(
     r"该消息.*(?:无法|不能)撤回|撤回超时",
     re.IGNORECASE,
 )
+
+
+def _normalize_react_badge_probe(raw: Any) -> Dict[str, Any]:
+    """Normalize `_CHECK_POST_REACT_JS` probe results (backward compatible with minimal dicts)."""
+    if not isinstance(raw, dict):
+        return {
+            "ok": False,
+            "menu_open": False,
+            "has_reaction_badge": False,
+            "badge_count": 0,
+            "badge_text": "",
+        }
+    has_badge = bool(raw.get("has_reaction_badge"))
+    raw_cnt = raw.get("badge_count")
+    if raw_cnt is not None and not isinstance(raw_cnt, bool):
+        try:
+            cnt = max(0, int(raw_cnt))
+        except (TypeError, ValueError):
+            cnt = 1 if has_badge else 0
+    else:
+        cnt = 1 if has_badge else 0
+    text = str(raw.get("badge_text") or "").strip()
+    return {
+        "ok": True,
+        "menu_open": bool(raw.get("menu_open")),
+        "has_reaction_badge": has_badge,
+        "badge_count": cnt,
+        "badge_text": text,
+    }
+
+
+def _extract_react_xhrs_from_tap(tap: CDPNetworkTap) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    """
+    Summarize captured `im_react` XHRs respecting `tap.finished`, `tap.failed_rids`, and `tap.records`.
+    Excludes `Network.loadingFailed` and unfinished in-flight requests from `http_ok=True`,
+    and detects explicit HTTP 4xx/5xx or JSON non-zero `status_code` rejections.
+    """
+    summary: List[Dict[str, Any]] = []
+    seen_rids = set()
+    finished_rids = getattr(tap, "finished", None) or set()
+    failed_rids = getattr(tap, "failed_rids", None) or set()
+    has_completed_http_200 = False
+    rejected = False
+    reject_reason = ""
+    captcha_or_auth = False
+    rate_limited = False
+
+    for rec in tap.records.get("im_react", ()):
+        rid = rec.get("request_id")
+        if rid:
+            seen_rids.add(rid)
+        u = str(rec.get("url") or "")
+        short_url = u.split("?")[0][-70:]
+        http_status = int(rec.get("http_status") or 0)
+        is_failed = bool(rid and rid in failed_rids)
+        is_completed = (not is_failed) and (
+            bool(rec.get("finished")) or (bool(rid) and rid in finished_rids)
+        )
+        if is_failed:
+            summary.append({"status": http_status or None, "url": short_url, "failed": True})
+            continue
+
+        payload = rec.get("payload") if isinstance(rec.get("payload"), dict) else None
+        is_binary = bool(rec.get("is_binary"))
+        parsed = endpoints.parse_im_send_response(http_status, payload, is_binary=is_binary)
+        sc = parsed.get("status_code")
+        smsg = str(parsed.get("status_msg") or "").strip()
+
+        if not is_completed:
+            summary.append({"status": http_status or None, "url": short_url, "in_flight": True})
+            if http_status >= 400:
+                rejected = True
+                reject_reason = reject_reason or f"react_rejected_http_{http_status}"
+            continue
+
+        item: Dict[str, Any] = {"status": http_status or None, "url": short_url}
+        if sc is not None and not is_binary:
+            item["status_code"] = sc
+        if smsg:
+            item["status_msg"] = smsg[:100]
+        summary.append(item)
+
+        if http_status >= 400:
+            rejected = True
+            reject_reason = reject_reason or f"react_rejected_http_{http_status}"
+        elif sc is not None and sc != 0:
+            tr = safety.translate_douyin_error(sc, status_msg=smsg, action="chat_react")
+            if sc in safety.AUTH_ERROR_CODES or tr.get("pause_for_human"):
+                captcha_or_auth = True
+            else:
+                rejected = True
+                reject_reason = reject_reason or f"react_rejected_code_{sc}"
+            if (
+                sc in safety.RATE_LIMIT_ERROR_CODES
+                or tr.get("error_category") == "rate_limited"
+                or (smsg and safety.RATE_LIMIT_MSG_RE.search(smsg))
+            ):
+                rate_limited = True
+        elif parsed.get("http_ok"):
+            has_completed_http_200 = True
+
+    for rid, meta in tap.pending.items():
+        if rid in seen_rids:
+            continue
+        route = str(meta.get("route") or "")
+        if route and route != "im_react":
+            continue
+        u = str(meta.get("url") or "")
+        if not u:
+            continue
+        seen_rids.add(rid)
+        short_url = u.split("?")[0][-70:]
+        http_status = int(meta.get("status") or 0)
+        if rid in failed_rids:
+            summary.append({"status": http_status or None, "url": short_url, "failed": True})
+            continue
+        if rid not in finished_rids:
+            summary.append({"status": http_status or None, "url": short_url, "in_flight": True})
+            if http_status >= 400:
+                rejected = True
+                reject_reason = reject_reason or f"react_rejected_http_{http_status}"
+            continue
+        summary.append({"status": http_status or None, "url": short_url})
+        if http_status >= 400:
+            rejected = True
+            reject_reason = reject_reason or f"react_rejected_http_{http_status}"
+        elif http_status == 200:
+            has_completed_http_200 = True
+
+    for fail in tap.failures.get("im_react", ()):
+        rid = fail.get("request_id")
+        if rid and rid in seen_rids:
+            continue
+        if rid:
+            seen_rids.add(rid)
+        u = str(fail.get("url") or "")
+        if u:
+            summary.append({
+                "status": None,
+                "url": u.split("?")[0][-70:],
+                "failed": True,
+                "error_text": str(fail.get("error_text") or "")[:80],
+            })
+
+    if rejected or captcha_or_auth:
+        http_ok: Optional[bool] = False
+    elif has_completed_http_200:
+        http_ok = True
+    elif summary:
+        http_ok = False
+    else:
+        http_ok = None
+
+    return summary, {
+        "http_ok": http_ok,
+        "rejected": rejected,
+        "reject_reason": reject_reason,
+        "captcha_or_auth": captcha_or_auth,
+        "rate_limited": rate_limited,
+    }
 
 _IM_RECALL_URL_RE = re.compile(r"(?:recall|message/recall|/im/|im_api)", re.IGNORECASE)
 _IM_RECALL_EXCLUDE_RE = re.compile(
@@ -833,22 +1102,44 @@ def react_to_message_in_open_chat(
     """
     React with an emoji to a specific message via right-click context menu (expanding full picker if needed).
     Default dry_run=True verifies target & emoji availability and dismisses cleanly with Escape.
+    Live verification requires the context menu to close AND either a genuine reaction badge delta vs
+    pre-click baseline OR a completed, non-failed, non-rejected HTTP 200 XHR (`http_ok is True`).
     """
     collected = collect_chat_messages(cdp, chat_name, limit=30)
-    if not collected.get("ok"):
-        return {"ok": False, "error": collected.get("error") or "cannot_read_messages"}
+    if not isinstance(collected, dict) or not collected.get("ok"):
+        return {
+            "ok": False,
+            "dispatched": False,
+            "reacted": False,
+            "verified": False,
+            "error": (collected.get("error") if isinstance(collected, dict) else None) or "cannot_read_messages",
+        }
 
     target = select_quote_message_candidate(collected["messages"], target_query)
     if not target:
         return {
             "ok": False,
+            "dispatched": False,
+            "reacted": False,
+            "verified": False,
             "error": f"react_target_not_found:{target_query}",
             "checked_messages": len(collected["messages"]),
         }
 
+    target_mid = str(target.get("msg_id") or "").strip()
+
     menu = open_message_context_menu(cdp, int(target["box_idx"]))
     if not menu.get("ok"):
-        out = {"ok": False, "error": menu.get("error") or "context_menu_failed", "target": target}
+        out = {
+            "ok": False,
+            "dispatched": False,
+            "reacted": False,
+            "verified": False,
+            "error": menu.get("error") or "context_menu_failed",
+            "target": target,
+            "target_mid": target_mid,
+            "target_msg_id": target_mid,
+        }
         for k in ("diag_screenshot", "diag_bytes", "diag_hint"):
             if k in menu:
                 out[k] = menu[k]
@@ -866,9 +1157,13 @@ def react_to_message_in_open_chat(
             return {
                 "ok": False,
                 "supported": False,
+                "dispatched": False,
+                "reacted": False,
+                "verified": False,
                 "error": "chat_emoji_reaction_not_supported_in_menu",
                 "available_menu_items": button_labels,
-                "target_msg_id": target.get("msg_id") or "",
+                "target_mid": target_mid,
+                "target_msg_id": target_mid,
                 "target_sender": target.get("sender") or "",
             }
 
@@ -887,10 +1182,14 @@ def react_to_message_in_open_chat(
             return {
                 "ok": False,
                 "supported": True,
+                "dispatched": False,
+                "reacted": False,
+                "verified": False,
                 "expanded_picker": expanded_picker,
                 "error": f"emoji_reaction_not_found:{emoji_query}",
                 "available_emojis": [e.get("label") or e.get("alt") or e.get("title") for e in emojis[:40]],
-                "target_msg_id": target.get("msg_id") or "",
+                "target_mid": target_mid,
+                "target_msg_id": target_mid,
             }
 
         if dry_run:
@@ -899,18 +1198,28 @@ def react_to_message_in_open_chat(
                 "ok": True,
                 "supported": True,
                 "dry_run": True,
+                "dispatched": False,
                 "reacted": False,
                 "expanded_picker": expanded_picker,
-                "target_msg_id": target.get("msg_id") or "",
+                "target_mid": target_mid,
+                "target_msg_id": target_mid,
                 "target_sender": target.get("sender") or "",
                 "matched_emoji": picked.get("label") or picked.get("alt") or emoji_query,
                 "available_emojis": [e.get("label") or e.get("alt") or e.get("title") for e in emojis[:20]],
             }
 
+        # Pre-click baseline: capture reaction badge state on the target message BEFORE clicking emoji
+        before_raw = call_js_fn(
+            cdp,
+            _CHECK_POST_REACT_JS,
+            args={"attr": config.TARGET_TAG_ATTR, "nonce": nonce or ""},
+        )
+        badge_before = _normalize_react_badge_probe(before_raw)
+
         tap = CDPNetworkTap(
             routes={"im_react": r"(?:property|reaction|emoji|/im/|im_api)"},
             submit_routes=("im_react",),
-            immediate_fetch=False,
+            immediate_fetch=True,
         )
         try:
             tap.enable(cdp)
@@ -920,36 +1229,125 @@ def react_to_message_in_open_chat(
             pass
 
         click_point(cdp, picked["x"], picked["y"], human=True)
-        cdp.pump_events(1.5)
-        drain_network_tap(tap, cdp)
 
+        toast_text = ""
+        explicit_reject = False
+        reject_reason = ""
+        captcha_or_auth = False
+        rate_limited = False
+        post = _normalize_react_badge_probe(None)
+        badge_delta = False
+        http_ok: Optional[bool] = None
         react_xhrs: List[Dict[str, Any]] = []
-        for meta in tap.pending.values():
-            u = str(meta.get("url") or "")
-            if u:
-                react_xhrs.append({"status": meta.get("status"), "url": u.split("?")[0][-70:]})
+        verified = False
 
-        post = call_js_fn(
-            cdp,
-            _CHECK_POST_REACT_JS,
-            args={"attr": config.TARGET_TAG_ATTR, "nonce": nonce or ""},
-        ) or {}
+        dl = time.time() + 1.8
+        polls = 0
+        max_polls = 6
+        while True:
+            polls += 1
+            cdp.pump_events(0.35)
+            drain_network_tap(tap, cdp)
 
-        http_ok = any(x.get("status") == 200 for x in react_xhrs) if react_xhrs else None
-        verified = bool((not post.get("menu_open")) and (post.get("has_reaction_badge") or http_ok is True or http_ok is None))
-        return {
-            "ok": verified,
+            seen_toast = safety.capture_visible_toast(cdp)
+            if seen_toast:
+                toast_text = seen_toast
+                toast_cls = errors.classify_toast(toast_text, domain="chat")
+                if toast_cls.get("pause_for_human"):
+                    captcha_or_auth = True
+                elif toast_cls.get("is_definite_failure") or _REACT_REJECT_TOAST_RE.search(toast_text):
+                    explicit_reject = True
+                    reject_reason = reject_reason or f"react_rejected_toast:{toast_text[:80]}"
+                if toast_cls.get("is_rate_limited") or safety.RATE_LIMIT_MSG_RE.search(toast_text):
+                    rate_limited = True
+                    if not captcha_or_auth:
+                        explicit_reject = True
+                        reject_reason = reject_reason or f"react_rejected_rate_limit:{toast_text[:80]}"
+
+            react_xhrs, xhr_info = _extract_react_xhrs_from_tap(tap)
+            http_ok = xhr_info["http_ok"]
+            if xhr_info["captcha_or_auth"]:
+                captcha_or_auth = True
+            if xhr_info["rate_limited"]:
+                rate_limited = True
+            if xhr_info["rejected"] and not captcha_or_auth:
+                explicit_reject = True
+                reject_reason = reject_reason or xhr_info["reject_reason"]
+
+            post_raw = call_js_fn(
+                cdp,
+                _CHECK_POST_REACT_JS,
+                args={"attr": config.TARGET_TAG_ATTR, "nonce": nonce or ""},
+            )
+            post = _normalize_react_badge_probe(post_raw)
+
+            badge_delta = bool(
+                badge_before["ok"]
+                and post["ok"]
+                and (
+                    (post["badge_count"] > badge_before["badge_count"])
+                    or (not badge_before["has_reaction_badge"] and post["has_reaction_badge"])
+                    or (
+                        post["has_reaction_badge"]
+                        and post["badge_count"] >= badge_before["badge_count"]
+                        and post["badge_text"] != badge_before["badge_text"]
+                    )
+                )
+            )
+            verified = bool(
+                (not captcha_or_auth)
+                and (not explicit_reject)
+                and (not post["menu_open"])
+                and (badge_delta or http_ok is True)
+            )
+            if verified or captcha_or_auth or explicit_reject or time.time() >= dl or polls >= max_polls:
+                break
+
+        res_out: Dict[str, Any] = {
+            "ok": bool(verified),
             "supported": True,
             "dry_run": False,
-            "reacted": True,
-            "verified": verified,
+            "dispatched": True,
+            "reacted": bool(verified),
+            "verified": bool(verified),
+            "rejected": bool(explicit_reject and not verified),
+            "reject_reason": reject_reason if (explicit_reject and not verified) else "",
+            "captcha_or_auth": bool(captcha_or_auth and not verified),
+            "rate_limited": bool(rate_limited and not verified),
+            "toast_text": toast_text,
             "expanded_picker": expanded_picker,
-            "target_msg_id": target.get("msg_id") or "",
+            "target_mid": target_mid,
+            "target_msg_id": target_mid,
             "target_sender": target.get("sender") or "",
             "matched_emoji": picked.get("label") or picked.get("alt") or emoji_query,
-            "has_reaction_badge": bool(post.get("has_reaction_badge")),
+            "menu_open": bool(post["menu_open"]),
+            "has_reaction_badge": bool(post["has_reaction_badge"]),
+            "badge_before": {
+                "has_reaction_badge": bool(badge_before["has_reaction_badge"]),
+                "badge_count": int(badge_before["badge_count"]),
+                "badge_text": str(badge_before["badge_text"]),
+            },
+            "badge_after": {
+                "has_reaction_badge": bool(post["has_reaction_badge"]),
+                "badge_count": int(post["badge_count"]),
+                "badge_text": str(post["badge_text"]),
+            },
+            "badge_count_before": int(badge_before["badge_count"]),
+            "badge_count_after": int(post["badge_count"]),
+            "badge_delta": bool(badge_delta),
+            "http_ok": http_ok,
             "react_xhrs": react_xhrs[:6],
         }
+        if not verified:
+            if captcha_or_auth:
+                res_out["error"] = "react_captcha_or_auth"
+            elif explicit_reject:
+                res_out["error"] = reject_reason or "react_rejected"
+            elif post["menu_open"]:
+                res_out["error"] = "react_menu_still_open"
+            else:
+                res_out["error"] = "react_verify_unconfirmed"
+        return res_out
     finally:
         if _is_context_menu_open(cdp):
             dismiss_context_menu(cdp)
@@ -1241,7 +1639,9 @@ def recall_message_in_open_chat(
 
 
 __all__ = [
+    "_CHECK_POST_REACT_JS",
     "_CHECK_RECALL_NOTICE_JS",
+    "_REACT_REJECT_TOAST_RE",
     "_RECALL_REJECT_TOAST_RE",
     "_probe_recall_notice",
     "_probe_message_list_metrics",
