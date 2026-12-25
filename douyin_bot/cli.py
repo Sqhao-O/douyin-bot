@@ -546,6 +546,9 @@ def cmd_chat_react(args: argparse.Namespace) -> None:
         target_query=getattr(args, "target", "last_other"),
         emoji_query=getattr(args, "emoji", ""),
         send=bool(getattr(args, "send", False)),
+        task_id=(getattr(args, "task_id", None) or "").strip() or None,
+        audit_retry=bool(getattr(args, "audit_retry", False)),
+        max_attempts=int(getattr(args, "max_attempts", 2) or 2),
         db_path=STATE_DB,
         send_env_file=SEND_ENV_FILE,
         connect_chat_fn=connect_chat_hydrated,
@@ -905,10 +908,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_say.add_argument("--max-attempts", type=int, default=2, help="账本最大尝试次数（默认 2）")
     p_say.set_defaults(fn=cmd_reply, send=True)
 
-    p_creact = sub.add_parser("chat-react", help="对私聊/群聊中单条消息进行表情回应（右键气泡，默认 dry-run，--send 执行）")
+    p_creact = sub.add_parser("chat-react", help="对私聊/群聊中单条消息进行表情回应（右键气泡，支持 --task-id 5 态幂等，默认 dry-run，--send 执行）")
     p_creact.add_argument("chat", help="会话名称")
     p_creact.add_argument("--target", default="last_other", help="目标消息（msg_id / 片段 / last / last_other / last_me，默认 last_other）")
     p_creact.add_argument("--emoji", required=True, help="表情名称或别名（如 赞/爱心/笑哭/like/heart/👍）")
+    p_creact.add_argument("--task-id", default="", help="可选 5 态账本幂等键（显式传入启严格跨重试去重；省略自动生成 auto_<uuid> 单次审计键）")
+    p_creact.add_argument("--audit-retry", action="store_true", default=False, help="对 SENDING/UNKNOWN_NEED_AUDIT 执行只读保守审计（防盲目重击取消回应）")
+    p_creact.add_argument("--max-attempts", type=int, default=2, help="账本最大尝试次数（默认 2）")
     p_creact.add_argument("--send", action="store_true", default=False, help="真实执行点击（仍受 send.env 与白名单门禁保护）")
     p_creact.set_defaults(fn=cmd_chat_react)
 

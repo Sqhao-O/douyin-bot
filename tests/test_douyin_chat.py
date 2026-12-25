@@ -5042,5 +5042,864 @@ class TestIssue17ChatAuditRetryFailClosedAndTimeBounded(unittest.TestCase):
             self.assertEqual(runtime_ledger.get_action("t_i17_trunc", "示例好友", "chat_send", db_path=db_path)["status"], runtime_ledger.STATUS_UNKNOWN_NEED_AUDIT)
 
 
+class TestIssue22ChatReactVerificationAndIdempotency(unittest.TestCase):
+    """Issue #22 regressions: remove http_ok-is-None false positive, badge delta baseline, XHR failed/in-flight isolation, UNKNOWN_NEED_AUDIT(6), conservative audit, and CLI --task-id."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.ctl = _load_douyin_ctl_module()
+
+    def _init_live_env(self, td: Path, chat_name: str = "示例好友"):
+        db_path = td / "state.db"
+        env_path = td / "send.env"
+        _init_temp_state_db(db_path)
+        runtime_ledger.init_schema(db_path)
+        env_path.write_text("DOUYIN_BOT_ALLOW_SEND=1\nSEESTARS_ALLOW_SEND=1\n", encoding="utf-8")
+        con = sqlite3.connect(str(db_path))
+        try:
+            con.execute("INSERT OR IGNORE INTO allowed_chats(chat_name, note) VALUES(?, 'test')", (chat_name,))
+            con.commit()
+        finally:
+            con.close()
+        return db_path, env_path
+
+    @staticmethod
+    def _fake_menu():
+        return {
+            "ok": True,
+            "nonce": "treact123456",
+            "buttons": [{"idx": 0, "label": "回复", "x": 200.0, "y": 200.0}],
+            "emojis": [
+                {"idx": 0, "label": "[赞]", "title": "[赞]", "x": 220.0, "y": 170.0},
+                {"idx": 1, "label": "[爱心]", "title": "[爱心]", "x": 250.0, "y": 170.0},
+            ],
+            "toggle_button": None,
+        }
+
+    @staticmethod
+    def _fake_msgs(mid: str = "7000000000000000810"):
+        return {
+            "ok": True,
+            "chat": "示例好友",
+            "messages": [
+                {"box_idx": 0, "msg_id": mid, "sender": "示例好友", "is_from_me": False, "text": "周末愉快"},
+            ],
+        }
+
+    @staticmethod
+    def _fake_health():
+        return {"logged_in": True, "captcha_detected": False, "url": "https://www.douyin.com/chat", "title": "示例好友"}
+
+    def _make_react_cdp(self, badge_results, emit_events_on_click=None, mock_bodies=None):
+        """Build a _FakeCDP responding to _CHECK_POST_REACT_JS and emitting CDP Network events on click."""
+        from douyin_bot.features.chat import messages as chat_messages
+
+        badge_iter = iter(badge_results)
+        last_badge = {"menu_open": False, "has_reaction_badge": False, "badge_count": 0, "badge_text": ""}
+        emitted = [False]
+
+        def _js(target, args=None):
+            nonlocal last_badge
+            if target == chat_messages._CHECK_POST_REACT_JS:
+                try:
+                    last_badge = next(badge_iter)
+                except StopIteration:
+                    pass
+                return last_badge
+            if target == chat_messages._PROBE_CONTEXT_MENU_STATE_JS:
+                return {"open": False, "neutral_pt": None}
+            return None
+
+        cdp = _FakeCDP(eval_side_effects=[_js] * 60)
+        cdp.mock_bodies = dict(mock_bodies or {})
+        orig_call = cdp.call
+
+        def _call(method, params=None, **kwargs):
+            if (
+                emit_events_on_click
+                and not emitted[0]
+                and method == "Input.dispatchMouseEvent"
+                and (params or {}).get("type") == "mouseReleased"
+            ):
+                emitted[0] = True
+                cdp.events.extend(emit_events_on_click)
+            if method == "Network.getResponseBody":
+                rid = (params or {}).get("requestId")
+                if rid in cdp.mock_bodies:
+                    return cdp.mock_bodies[rid]
+            return orig_call(method, params, **kwargs)
+
+        cdp.call = _call
+        return cdp
+
+    def test_check_post_react_js_badge_baseline_and_delta_in_node_vm(self):
+        """Node VM verification of _CHECK_POST_REACT_JS structured {menu_open, has_reaction_badge, badge_count, badge_text}."""
+        if NODE_BIN is None:
+            self.skipTest("node binary not available on host")
+        from douyin_bot.features.chat import messages as chat_messages
+
+        js_src = chat_messages._CHECK_POST_REACT_JS
+        harness = f"""
+const vm = require('vm');
+const fnSrc = {json.dumps(js_src)};
+
+function makeEl(cfg) {{
+  const el = {{
+    tagName: (cfg.tag || 'DIV').toUpperCase(),
+    className: cfg.cls || '',
+    innerText: cfg.text || '',
+    textContent: cfg.text || '',
+    title: cfg.title || '',
+    alt: cfg.alt || '',
+    src: cfg.src || '',
+    style: cfg.style || {{ display: 'block', visibility: 'visible', opacity: '1' }},
+    children: [],
+    _rect: cfg.rect || {{ left: 10, top: 10, right: 60, bottom: 34, x: 10, y: 10, width: 50, height: 24 }},
+    getBoundingClientRect() {{ return this._rect; }},
+    getAttribute(k) {{
+      if (k === 'title') return this.title || null;
+      if (k === 'alt') return this.alt || null;
+      if (k === 'src') return this.src || null;
+      if (k === 'aria-label') return cfg.ariaLabel || null;
+      return null;
+    }},
+    contains(other) {{
+      if (other === this) return true;
+      return this.children.some(c => c.contains(other));
+    }},
+    querySelectorAll(sel) {{
+      const out = [];
+      const visit = (node) => {{
+        for (const ch of node.children) {{
+          if (sel === '*') {{
+            out.push(ch);
+          }} else if (sel === 'img') {{
+            if (ch.tagName === 'IMG') out.push(ch);
+          }} else if (sel.includes('property') || sel.includes('reaction')) {{
+            if (/(property|reaction|emojiLike|EmojiReply)/i.test(ch.className || '')) out.push(ch);
+          }}
+          visit(ch);
+        }}
+      }};
+      visit(this);
+      return out;
+    }},
+    querySelector(sel) {{
+      const all = this.querySelectorAll(sel);
+      return all.length ? all[0] : null;
+    }}
+  }};
+  for (const chCfg of (cfg.children || [])) {{
+    el.children.push(makeEl(chCfg));
+  }}
+  return el;
+}}
+
+function runCase(boxCfg, menuOpen) {{
+  const box = boxCfg ? makeEl(boxCfg) : null;
+  const pop = menuOpen ? makeEl({{
+    cls: 'semi-popover',
+    rect: {{ left: 100, top: 100, right: 300, bottom: 200, x: 100, y: 100, width: 200, height: 100 }},
+    children: [
+      {{ tag: 'BUTTON', text: '回复', rect: {{ left: 110, top: 140, right: 160, bottom: 164, x: 110, y: 140, width: 50, height: 24 }} }}
+    ]
+  }}) : null;
+  if (pop) {{
+    pop.querySelectorAll = (sel) => {{
+      if (sel.includes('button')) return pop.children;
+      return [];
+    }};
+  }}
+  const sandbox = {{
+    window: {{ innerWidth: 1280, innerHeight: 720 }},
+    getComputedStyle: (el) => (el && el.style) || {{}},
+    document: {{
+      querySelector: (s) => (s.includes('data-douyin-bot-target="nonce1"') ? box : null),
+      querySelectorAll: (s) => {{
+        if (pop && s.includes('.semi-popover')) return [pop];
+        return [];
+      }}
+    }}
+  }};
+  const fn = vm.runInNewContext(fnSrc, sandbox);
+  return fn({{ attr: 'data-douyin-bot-target', nonce: 'nonce1' }});
+}}
+
+// 1) No reaction badges at all
+const rNone = runCase({{ cls: 'msgBox', children: [] }}, false);
+
+// 2) Hidden 0x0 reaction container ignored
+const rHidden = runCase({{
+  cls: 'msgBox',
+  children: [{{ cls: 'PropertyList', rect: {{ width: 0, height: 0, left: 0, top: 0, right: 0, bottom: 0 }} }}]
+}}, false);
+
+// 3) Single existing reaction badge: [赞] 1 (menu still open before click)
+const rBefore = runCase({{
+  cls: 'msgBox',
+  children: [{{
+    cls: 'PropertyList',
+    text: '1',
+    children: [{{
+      cls: 'PropertyItem',
+      text: '1',
+      children: [
+        {{ tag: 'IMG', title: '[赞]', alt: '[赞]' }},
+        {{ tag: 'SPAN', text: '1' }}
+      ]
+    }}]
+  }}]
+}}, true);
+
+// 4) Count incremented: [赞] 2 (menu closed after click)
+const rInc = runCase({{
+  cls: 'msgBox',
+  children: [{{
+    cls: 'PropertyList',
+    text: '2',
+    children: [{{
+      cls: 'PropertyItem',
+      text: '2',
+      children: [
+        {{ tag: 'IMG', title: '[赞]', alt: '[赞]' }},
+        {{ tag: 'SPAN', text: '2' }}
+      ]
+    }}]
+  }}]
+}}, false);
+
+// 5) Second distinct emoji reaction added: [赞] 1 + [爱心] 1
+const rTwo = runCase({{
+  cls: 'msgBox',
+  children: [{{
+    cls: 'PropertyList',
+    text: '1 1',
+    children: [
+      {{ cls: 'PropertyItem', text: '1', children: [{{ tag: 'IMG', title: '[赞]' }}, {{ tag: 'SPAN', text: '1' }}] }},
+      {{ cls: 'PropertyItem', text: '1', children: [{{ tag: 'IMG', title: '[爱心]' }}, {{ tag: 'SPAN', text: '1' }}] }}
+    ]
+  }}]
+}}, false);
+
+console.log(JSON.stringify({{ rNone, rHidden, rBefore, rInc, rTwo }}));
+"""
+        proc = subprocess.run([NODE_BIN, "-e", harness], capture_output=True, text=True, timeout=15, check=False)
+        self.assertEqual(proc.returncode, 0, f"Node react badge harness failed:\n{proc.stderr}")
+        res = json.loads(proc.stdout.strip())
+        self.assertEqual(res["rNone"], {"menu_open": False, "has_reaction_badge": False, "badge_count": 0, "badge_text": ""})
+        self.assertEqual(res["rHidden"], {"menu_open": False, "has_reaction_badge": False, "badge_count": 0, "badge_text": ""})
+        self.assertTrue(res["rBefore"]["menu_open"])
+        self.assertTrue(res["rBefore"]["has_reaction_badge"])
+        self.assertEqual(res["rBefore"]["badge_count"], 1)
+        self.assertEqual(res["rBefore"]["badge_text"], "[赞] 1")
+        self.assertFalse(res["rInc"]["menu_open"])
+        self.assertEqual(res["rInc"]["badge_count"], 2)
+        self.assertEqual(res["rInc"]["badge_text"], "[赞] 2")
+        self.assertEqual(res["rTwo"]["badge_count"], 2)
+        self.assertIn("[赞]", res["rTwo"]["badge_text"])
+        self.assertIn("[爱心]", res["rTwo"]["badge_text"])
+
+    def test_no_xhr_and_no_badge_change_returns_unverified_unknown_exit_6(self):
+        """Scenario 1: http_ok is None (zero XHR) + no badge change -> ok=False, reacted=False, verified=False, UNKNOWN_NEED_AUDIT, exit 6."""
+        with tempfile.TemporaryDirectory() as td:
+            db_path, env_path = self._init_live_env(Path(td))
+            cdp = self._make_react_cdp(
+                badge_results=[
+                    {"menu_open": True, "has_reaction_badge": False, "badge_count": 0, "badge_text": ""},
+                    {"menu_open": False, "has_reaction_badge": False, "badge_count": 0, "badge_text": ""},
+                ]
+            )
+            fake_t = [100.0]
+
+            def _tick():
+                fake_t[0] += 1.2
+                return fake_t[0]
+
+            with mock.patch("douyin_bot.features.chat.messages.collect_chat_messages", return_value=self._fake_msgs("7000000000000000811")), \
+                 mock.patch("douyin_bot.features.chat.messages.open_message_context_menu", return_value=self._fake_menu()), \
+                 mock.patch("douyin_bot.features.chat.messages.time.sleep", return_value=None), \
+                 mock.patch("douyin_bot.features.chat.messages.time.time", side_effect=_tick), \
+                 mock.patch("douyin_bot.runtime.interact.clear_element_tag"), \
+                 mock.patch("douyin_bot.runtime.safety.capture_visible_toast", return_value=""), \
+                 mock.patch("douyin_bot.runtime.guards.evaluate_write_safety_guards", return_value={"ok": True, "blocked_by": []}), \
+                 mock.patch("douyin_bot.runtime.guards.record_write_fuse_event"), \
+                 mock.patch("douyin_bot.runtime.diag.capture_failure_diag", return_value={}):
+                out, code = dchat.run_chat_react(
+                    "示例好友",
+                    target_query="last_other",
+                    emoji_query="赞",
+                    send=True,
+                    task_id="t_react_no_xhr",
+                    db_path=db_path,
+                    send_env_file=env_path,
+                    connect_chat_fn=lambda **_kw: (cdp, {"created": False}),
+                    health_check_fn=lambda _c: self._fake_health(),
+                    ensure_open_fn=lambda _c, _name: {"ok": True, "already_open": True},
+                )
+            self.assertEqual(code, EXIT_UNKNOWN_AUDIT)
+            self.assertFalse(out["ok"])
+            self.assertFalse(out["reacted"])
+            self.assertFalse(out["verified"])
+            self.assertTrue(out["dispatched"])
+            self.assertFalse(out["rejected"])
+            self.assertIsNone(out["http_ok"])
+            self.assertFalse(out["badge_delta"])
+            self.assertEqual(out["target_mid"], "7000000000000000811")
+            self.assertEqual(out["ledger_status"], runtime_ledger.STATUS_UNKNOWN_NEED_AUDIT)
+            row = runtime_ledger.get_action("t_react_no_xhr", "示例好友:last_other:赞", "chat_react", db_path=db_path)
+            self.assertIsNotNone(row)
+            self.assertEqual(row["status"], runtime_ledger.STATUS_UNKNOWN_NEED_AUDIT)
+            self.assertEqual(row["cid"], "7000000000000000811")
+
+    def test_preexisting_badge_without_delta_and_no_xhr_is_not_verified_exit_6(self):
+        """Scenario 2: Target ALREADY had a reaction badge before click, unchanged after click, no XHR -> NOT verified, exit 6."""
+        with tempfile.TemporaryDirectory() as td:
+            db_path, env_path = self._init_live_env(Path(td))
+            cdp = self._make_react_cdp(
+                badge_results=[
+                    {"menu_open": True, "has_reaction_badge": True, "badge_count": 1, "badge_text": "[赞] 1"},
+                    {"menu_open": False, "has_reaction_badge": True, "badge_count": 1, "badge_text": "[赞] 1"},
+                ]
+            )
+            fake_t = [200.0]
+
+            def _tick():
+                fake_t[0] += 1.2
+                return fake_t[0]
+
+            with mock.patch("douyin_bot.features.chat.messages.collect_chat_messages", return_value=self._fake_msgs("7000000000000000812")), \
+                 mock.patch("douyin_bot.features.chat.messages.open_message_context_menu", return_value=self._fake_menu()), \
+                 mock.patch("douyin_bot.features.chat.messages.time.sleep", return_value=None), \
+                 mock.patch("douyin_bot.features.chat.messages.time.time", side_effect=_tick), \
+                 mock.patch("douyin_bot.runtime.interact.clear_element_tag"), \
+                 mock.patch("douyin_bot.runtime.safety.capture_visible_toast", return_value=""), \
+                 mock.patch("douyin_bot.runtime.guards.evaluate_write_safety_guards", return_value={"ok": True, "blocked_by": []}), \
+                 mock.patch("douyin_bot.runtime.guards.record_write_fuse_event"), \
+                 mock.patch("douyin_bot.runtime.diag.capture_failure_diag", return_value={}):
+                out, code = dchat.run_chat_react(
+                    "示例好友",
+                    target_query="last_other",
+                    emoji_query="赞",
+                    send=True,
+                    task_id="t_react_pre_badge",
+                    db_path=db_path,
+                    send_env_file=env_path,
+                    connect_chat_fn=lambda **_kw: (cdp, {"created": False}),
+                    health_check_fn=lambda _c: self._fake_health(),
+                    ensure_open_fn=lambda _c, _name: {"ok": True, "already_open": True},
+                )
+            self.assertEqual(code, EXIT_UNKNOWN_AUDIT)
+            self.assertFalse(out["ok"])
+            self.assertFalse(out["reacted"])
+            self.assertFalse(out["verified"])
+            self.assertTrue(out["has_reaction_badge"])
+            self.assertFalse(out["badge_delta"])
+            self.assertEqual(out["badge_count_before"], 1)
+            self.assertEqual(out["badge_count_after"], 1)
+            self.assertEqual(out["ledger_status"], runtime_ledger.STATUS_UNKNOWN_NEED_AUDIT)
+
+            # Subcase 2b: Badge count shrank (2 -> 1, e.g. someone removed a reaction or toggle-off) with no XHR -> NOT verified!
+            cdp_shrink = self._make_react_cdp(
+                badge_results=[
+                    {"menu_open": True, "has_reaction_badge": True, "badge_count": 2, "badge_text": "[赞] 1 | [爱心] 1"},
+                    {"menu_open": False, "has_reaction_badge": True, "badge_count": 1, "badge_text": "[赞] 1"},
+                ]
+            )
+            fake_ts = [250.0]
+
+            def _ticks():
+                fake_ts[0] += 1.2
+                return fake_ts[0]
+
+            with mock.patch("douyin_bot.features.chat.messages.collect_chat_messages", return_value=self._fake_msgs("7000000000000000824")), \
+                 mock.patch("douyin_bot.features.chat.messages.open_message_context_menu", return_value=self._fake_menu()), \
+                 mock.patch("douyin_bot.features.chat.messages.time.sleep", return_value=None), \
+                 mock.patch("douyin_bot.features.chat.messages.time.time", side_effect=_ticks), \
+                 mock.patch("douyin_bot.runtime.interact.clear_element_tag"), \
+                 mock.patch("douyin_bot.runtime.safety.capture_visible_toast", return_value=""):
+                res_s = dchat.react_to_message_in_open_chat(cdp_shrink, "示例好友", "last_other", "赞", dry_run=False)
+            self.assertFalse(res_s["ok"] or res_s["reacted"] or res_s["verified"])
+            self.assertFalse(res_s["badge_delta"])
+
+            # Subcase 2c: Context menu stays open after click (menu_open=True) -> NEVER verified even if badge changed!
+            cdp_open = self._make_react_cdp(
+                badge_results=[
+                    {"menu_open": True, "has_reaction_badge": False, "badge_count": 0, "badge_text": ""},
+                    {"menu_open": True, "has_reaction_badge": True, "badge_count": 1, "badge_text": "[赞] 1"},
+                ]
+            )
+            fake_to = [280.0]
+
+            def _ticko():
+                fake_to[0] += 1.2
+                return fake_to[0]
+
+            with mock.patch("douyin_bot.features.chat.messages.collect_chat_messages", return_value=self._fake_msgs("7000000000000000825")), \
+                 mock.patch("douyin_bot.features.chat.messages.open_message_context_menu", return_value=self._fake_menu()), \
+                 mock.patch("douyin_bot.features.chat.messages.time.sleep", return_value=None), \
+                 mock.patch("douyin_bot.features.chat.messages.time.time", side_effect=_ticko), \
+                 mock.patch("douyin_bot.runtime.interact.clear_element_tag"), \
+                 mock.patch("douyin_bot.runtime.safety.capture_visible_toast", return_value=""):
+                res_o = dchat.react_to_message_in_open_chat(cdp_open, "示例好友", "last_other", "赞", dry_run=False)
+            self.assertFalse(res_o["ok"] or res_o["reacted"] or res_o["verified"])
+            self.assertEqual(res_o["error"], "react_menu_still_open")
+
+    def test_loading_failed_and_unfinished_200_xhr_never_verify_exit_6(self):
+        """Scenario 3: responseReceived(200) + loadingFailed OR unfinished in-flight 200 -> NOT verified, exit 6."""
+        with tempfile.TemporaryDirectory() as td:
+            db_path, env_path = self._init_live_env(Path(td))
+
+            # 3a: responseReceived(200) followed by Network.loadingFailed
+            failed_events = [
+                {"method": "Network.requestWillBeSent", "params": {"requestId": "req_rx_fail", "request": {"method": "POST", "url": "https://imapi.douyin.com/v1/message/property"}}},
+                {"method": "Network.responseReceived", "params": {"requestId": "req_rx_fail", "response": {"status": 200, "url": "https://imapi.douyin.com/v1/message/property"}}},
+                {"method": "Network.loadingFailed", "params": {"requestId": "req_rx_fail", "errorText": "net::ERR_CONNECTION_RESET"}},
+            ]
+            cdp_fail = self._make_react_cdp(
+                badge_results=[
+                    {"menu_open": True, "has_reaction_badge": False, "badge_count": 0, "badge_text": ""},
+                    {"menu_open": False, "has_reaction_badge": False, "badge_count": 0, "badge_text": ""},
+                ],
+                emit_events_on_click=failed_events,
+            )
+            fake_t1 = [300.0]
+
+            def _tick1():
+                fake_t1[0] += 1.2
+                return fake_t1[0]
+
+            with mock.patch("douyin_bot.features.chat.messages.collect_chat_messages", return_value=self._fake_msgs("7000000000000000813")), \
+                 mock.patch("douyin_bot.features.chat.messages.open_message_context_menu", return_value=self._fake_menu()), \
+                 mock.patch("douyin_bot.features.chat.messages.time.sleep", return_value=None), \
+                 mock.patch("douyin_bot.features.chat.messages.time.time", side_effect=_tick1), \
+                 mock.patch("douyin_bot.runtime.interact.clear_element_tag"), \
+                 mock.patch("douyin_bot.runtime.safety.capture_visible_toast", return_value=""), \
+                 mock.patch("douyin_bot.runtime.guards.evaluate_write_safety_guards", return_value={"ok": True, "blocked_by": []}), \
+                 mock.patch("douyin_bot.runtime.guards.record_write_fuse_event"), \
+                 mock.patch("douyin_bot.runtime.diag.capture_failure_diag", return_value={}):
+                out_f, code_f = dchat.run_chat_react(
+                    "示例好友",
+                    target_query="last_other",
+                    emoji_query="赞",
+                    send=True,
+                    task_id="t_react_load_fail",
+                    db_path=db_path,
+                    send_env_file=env_path,
+                    connect_chat_fn=lambda **_kw: (cdp_fail, {"created": False}),
+                    health_check_fn=lambda _c: self._fake_health(),
+                    ensure_open_fn=lambda _c, _name: {"ok": True, "already_open": True},
+                )
+            self.assertEqual(code_f, EXIT_UNKNOWN_AUDIT)
+            self.assertFalse(out_f["ok"])
+            self.assertFalse(out_f["reacted"])
+            self.assertFalse(out_f["verified"])
+            self.assertFalse(out_f["rejected"])
+            self.assertIs(out_f["http_ok"], False)
+            self.assertEqual(out_f["ledger_status"], runtime_ledger.STATUS_UNKNOWN_NEED_AUDIT)
+            self.assertTrue(any(x.get("failed") is True for x in out_f["react_xhrs"]))
+
+            # 3b: responseReceived(200) WITHOUT loadingFinished (unfinished in-flight)
+            inflight_events = [
+                {"method": "Network.requestWillBeSent", "params": {"requestId": "req_rx_inflight", "request": {"method": "POST", "url": "https://imapi.douyin.com/v1/message/property"}}},
+                {"method": "Network.responseReceived", "params": {"requestId": "req_rx_inflight", "response": {"status": 200, "url": "https://imapi.douyin.com/v1/message/property"}}},
+            ]
+            cdp_inf = self._make_react_cdp(
+                badge_results=[
+                    {"menu_open": True, "has_reaction_badge": False, "badge_count": 0, "badge_text": ""},
+                    {"menu_open": False, "has_reaction_badge": False, "badge_count": 0, "badge_text": ""},
+                ],
+                emit_events_on_click=inflight_events,
+            )
+            fake_t2 = [400.0]
+
+            def _tick2():
+                fake_t2[0] += 1.2
+                return fake_t2[0]
+
+            with mock.patch("douyin_bot.features.chat.messages.collect_chat_messages", return_value=self._fake_msgs("7000000000000000814")), \
+                 mock.patch("douyin_bot.features.chat.messages.open_message_context_menu", return_value=self._fake_menu()), \
+                 mock.patch("douyin_bot.features.chat.messages.time.sleep", return_value=None), \
+                 mock.patch("douyin_bot.features.chat.messages.time.time", side_effect=_tick2), \
+                 mock.patch("douyin_bot.runtime.interact.clear_element_tag"), \
+                 mock.patch("douyin_bot.runtime.safety.capture_visible_toast", return_value=""), \
+                 mock.patch("douyin_bot.runtime.guards.evaluate_write_safety_guards", return_value={"ok": True, "blocked_by": []}), \
+                 mock.patch("douyin_bot.runtime.guards.record_write_fuse_event"), \
+                 mock.patch("douyin_bot.runtime.diag.capture_failure_diag", return_value={}):
+                out_i, code_i = dchat.run_chat_react(
+                    "示例好友",
+                    target_query="last_other",
+                    emoji_query="赞",
+                    send=True,
+                    task_id="t_react_inflight",
+                    db_path=db_path,
+                    send_env_file=env_path,
+                    connect_chat_fn=lambda **_kw: (cdp_inf, {"created": False}),
+                    health_check_fn=lambda _c: self._fake_health(),
+                    ensure_open_fn=lambda _c, _name: {"ok": True, "already_open": True},
+                )
+            self.assertEqual(code_i, EXIT_UNKNOWN_AUDIT)
+            self.assertFalse(out_i["ok"])
+            self.assertFalse(out_i["reacted"])
+            self.assertFalse(out_i["verified"])
+            self.assertIs(out_i["http_ok"], False)
+            self.assertEqual(out_i["ledger_status"], runtime_ledger.STATUS_UNKNOWN_NEED_AUDIT)
+            self.assertTrue(any(x.get("in_flight") is True for x in out_i["react_xhrs"]))
+
+    def test_badge_delta_or_completed_200_xhr_confirms_exit_0(self):
+        """Scenario 4: Badge delta increased/changed OR completed non-failed 200 XHR -> CONFIRMED, exit 0."""
+        with tempfile.TemporaryDirectory() as td:
+            db_path, env_path = self._init_live_env(Path(td))
+
+            # 4a: Badge delta increased (1 -> 2) with no XHR (e.g. WebSocket push) -> CONFIRMED exit 0
+            cdp_badge = self._make_react_cdp(
+                badge_results=[
+                    {"menu_open": True, "has_reaction_badge": True, "badge_count": 1, "badge_text": "[赞] 1"},
+                    {"menu_open": False, "has_reaction_badge": True, "badge_count": 2, "badge_text": "[赞] 2"},
+                ]
+            )
+            with mock.patch("douyin_bot.features.chat.messages.collect_chat_messages", return_value=self._fake_msgs("7000000000000000815")), \
+                 mock.patch("douyin_bot.features.chat.messages.open_message_context_menu", return_value=self._fake_menu()), \
+                 mock.patch("douyin_bot.features.chat.messages.time.sleep", return_value=None), \
+                 mock.patch("douyin_bot.runtime.interact.clear_element_tag"), \
+                 mock.patch("douyin_bot.runtime.safety.capture_visible_toast", return_value=""), \
+                 mock.patch("douyin_bot.runtime.guards.evaluate_write_safety_guards", return_value={"ok": True, "blocked_by": []}), \
+                 mock.patch("douyin_bot.runtime.guards.record_write_fuse_event"):
+                out_b, code_b = dchat.run_chat_react(
+                    "示例好友",
+                    target_query="last_other",
+                    emoji_query="赞",
+                    send=True,
+                    task_id="t_react_badge_ok",
+                    db_path=db_path,
+                    send_env_file=env_path,
+                    connect_chat_fn=lambda **_kw: (cdp_badge, {"created": False}),
+                    health_check_fn=lambda _c: self._fake_health(),
+                    ensure_open_fn=lambda _c, _name: {"ok": True, "already_open": True},
+                )
+            self.assertEqual(code_b, EXIT_OK)
+            self.assertTrue(out_b["ok"] and out_b["reacted"] and out_b["verified"] and out_b["badge_delta"])
+            self.assertEqual(out_b["badge_count_before"], 1)
+            self.assertEqual(out_b["badge_count_after"], 2)
+            self.assertEqual(out_b["ledger_status"], runtime_ledger.STATUS_CONFIRMED)
+            self.assertEqual(out_b["cid"], "7000000000000000815")
+
+            # 4b: Badge text changed (same count=1, text "[赞] 成员A" -> "[赞] 成员A、我") -> CONFIRMED exit 0
+            cdp_txt = self._make_react_cdp(
+                badge_results=[
+                    {"menu_open": True, "has_reaction_badge": True, "badge_count": 1, "badge_text": "[赞] 成员A"},
+                    {"menu_open": False, "has_reaction_badge": True, "badge_count": 1, "badge_text": "[赞] 成员A、我"},
+                ]
+            )
+            with mock.patch("douyin_bot.features.chat.messages.collect_chat_messages", return_value=self._fake_msgs("7000000000000000816")), \
+                 mock.patch("douyin_bot.features.chat.messages.open_message_context_menu", return_value=self._fake_menu()), \
+                 mock.patch("douyin_bot.features.chat.messages.time.sleep", return_value=None), \
+                 mock.patch("douyin_bot.runtime.interact.clear_element_tag"), \
+                 mock.patch("douyin_bot.runtime.safety.capture_visible_toast", return_value=""):
+                res_txt = dchat.react_to_message_in_open_chat(cdp_txt, "示例好友", "last_other", "赞", dry_run=False)
+            self.assertTrue(res_txt["ok"] and res_txt["reacted"] and res_txt["verified"] and res_txt["badge_delta"])
+
+            # 4c: Completed non-failed HTTP 200 JSON status_code=0 (no DOM badge change) -> CONFIRMED exit 0
+            ok_events = [
+                {"method": "Network.requestWillBeSent", "params": {"requestId": "req_rx_ok", "request": {"method": "POST", "url": "https://imapi.douyin.com/v1/message/property"}}},
+                {"method": "Network.responseReceived", "params": {"requestId": "req_rx_ok", "response": {"status": 200, "url": "https://imapi.douyin.com/v1/message/property", "headers": {"content-type": "application/json"}}}},
+                {"method": "Network.loadingFinished", "params": {"requestId": "req_rx_ok"}},
+            ]
+            cdp_xhr = self._make_react_cdp(
+                badge_results=[
+                    {"menu_open": True, "has_reaction_badge": False, "badge_count": 0, "badge_text": ""},
+                    {"menu_open": False, "has_reaction_badge": False, "badge_count": 0, "badge_text": ""},
+                ],
+                emit_events_on_click=ok_events,
+                mock_bodies={"req_rx_ok": {"body": json.dumps({"status_code": 0}), "base64Encoded": False}},
+            )
+            with mock.patch("douyin_bot.features.chat.messages.collect_chat_messages", return_value=self._fake_msgs("7000000000000000817")), \
+                 mock.patch("douyin_bot.features.chat.messages.open_message_context_menu", return_value=self._fake_menu()), \
+                 mock.patch("douyin_bot.features.chat.messages.time.sleep", return_value=None), \
+                 mock.patch("douyin_bot.runtime.interact.clear_element_tag"), \
+                 mock.patch("douyin_bot.runtime.safety.capture_visible_toast", return_value=""), \
+                 mock.patch("douyin_bot.runtime.guards.evaluate_write_safety_guards", return_value={"ok": True, "blocked_by": []}), \
+                 mock.patch("douyin_bot.runtime.guards.record_write_fuse_event"):
+                out_x, code_x = dchat.run_chat_react(
+                    "示例好友",
+                    target_query="last_other",
+                    emoji_query="赞",
+                    send=True,
+                    task_id="t_react_xhr_ok",
+                    db_path=db_path,
+                    send_env_file=env_path,
+                    connect_chat_fn=lambda **_kw: (cdp_xhr, {"created": False}),
+                    health_check_fn=lambda _c: self._fake_health(),
+                    ensure_open_fn=lambda _c, _name: {"ok": True, "already_open": True},
+                )
+            self.assertEqual(code_x, EXIT_OK)
+            self.assertTrue(out_x["ok"] and out_x["reacted"] and out_x["verified"])
+            self.assertIs(out_x["http_ok"], True)
+            self.assertEqual(out_x["ledger_status"], runtime_ledger.STATUS_CONFIRMED)
+            self.assertEqual(out_x["cid"], "7000000000000000817")
+
+    def test_explicit_reject_toast_http_4xx_nonzero_code_and_captcha(self):
+        """Scenario 5: Explicit reject Toast / HTTP 4xx / non-zero status_code -> FAILED_DEFINITE(4); captcha Toast -> PAUSED_FOR_HUMAN(3)."""
+        with tempfile.TemporaryDirectory() as td:
+            db_path, env_path = self._init_live_env(Path(td))
+
+            # 5a: Reject Toast ("回应失败") -> FAILED_DEFINITE exit 4
+            cdp_toast = self._make_react_cdp(
+                badge_results=[
+                    {"menu_open": True, "has_reaction_badge": False, "badge_count": 0, "badge_text": ""},
+                    {"menu_open": False, "has_reaction_badge": False, "badge_count": 0, "badge_text": ""},
+                ]
+            )
+            with mock.patch("douyin_bot.features.chat.messages.collect_chat_messages", return_value=self._fake_msgs("7000000000000000818")), \
+                 mock.patch("douyin_bot.features.chat.messages.open_message_context_menu", return_value=self._fake_menu()), \
+                 mock.patch("douyin_bot.features.chat.messages.time.sleep", return_value=None), \
+                 mock.patch("douyin_bot.runtime.interact.clear_element_tag"), \
+                 mock.patch("douyin_bot.runtime.safety.capture_visible_toast", return_value="回应失败"), \
+                 mock.patch("douyin_bot.runtime.guards.evaluate_write_safety_guards", return_value={"ok": True, "blocked_by": []}), \
+                 mock.patch("douyin_bot.runtime.guards.record_write_fuse_event"), \
+                 mock.patch("douyin_bot.runtime.diag.capture_failure_diag", return_value={}):
+                out_t, code_t = dchat.run_chat_react(
+                    "示例好友",
+                    target_query="last_other",
+                    emoji_query="赞",
+                    send=True,
+                    task_id="t_react_rej_toast",
+                    db_path=db_path,
+                    send_env_file=env_path,
+                    connect_chat_fn=lambda **_kw: (cdp_toast, {"created": False}),
+                    health_check_fn=lambda _c: self._fake_health(),
+                    ensure_open_fn=lambda _c, _name: {"ok": True, "already_open": True},
+                )
+            self.assertEqual(code_t, EXIT_FAILED_DEFINITE)
+            self.assertFalse(out_t["ok"] or out_t["reacted"] or out_t["verified"])
+            self.assertTrue(out_t["rejected"])
+            self.assertEqual(out_t["ledger_status"], runtime_ledger.STATUS_FAILED_DEFINITE)
+
+            # 5b: HTTP 403 XHR -> FAILED_DEFINITE exit 4
+            xhr_403 = [
+                {"method": "Network.requestWillBeSent", "params": {"requestId": "req_rx_403", "request": {"method": "POST", "url": "https://imapi.douyin.com/v1/message/property"}}},
+                {"method": "Network.responseReceived", "params": {"requestId": "req_rx_403", "response": {"status": 403, "url": "https://imapi.douyin.com/v1/message/property"}}},
+                {"method": "Network.loadingFinished", "params": {"requestId": "req_rx_403"}},
+            ]
+            cdp_403 = self._make_react_cdp(
+                badge_results=[
+                    {"menu_open": True, "has_reaction_badge": False, "badge_count": 0, "badge_text": ""},
+                    {"menu_open": False, "has_reaction_badge": False, "badge_count": 0, "badge_text": ""},
+                ],
+                emit_events_on_click=xhr_403,
+            )
+            with mock.patch("douyin_bot.features.chat.messages.collect_chat_messages", return_value=self._fake_msgs("7000000000000000819")), \
+                 mock.patch("douyin_bot.features.chat.messages.open_message_context_menu", return_value=self._fake_menu()), \
+                 mock.patch("douyin_bot.features.chat.messages.time.sleep", return_value=None), \
+                 mock.patch("douyin_bot.runtime.interact.clear_element_tag"), \
+                 mock.patch("douyin_bot.runtime.safety.capture_visible_toast", return_value=""), \
+                 mock.patch("douyin_bot.runtime.guards.evaluate_write_safety_guards", return_value={"ok": True, "blocked_by": []}), \
+                 mock.patch("douyin_bot.runtime.guards.record_write_fuse_event"), \
+                 mock.patch("douyin_bot.runtime.diag.capture_failure_diag", return_value={}):
+                out_403, code_403 = dchat.run_chat_react(
+                    "示例好友",
+                    target_query="last_other",
+                    emoji_query="赞",
+                    send=True,
+                    task_id="t_react_rej_403",
+                    db_path=db_path,
+                    send_env_file=env_path,
+                    connect_chat_fn=lambda **_kw: (cdp_403, {"created": False}),
+                    health_check_fn=lambda _c: self._fake_health(),
+                    ensure_open_fn=lambda _c, _name: {"ok": True, "already_open": True},
+                )
+            self.assertEqual(code_403, EXIT_FAILED_DEFINITE)
+            self.assertFalse(out_403["ok"] or out_403["reacted"] or out_403["verified"])
+            self.assertTrue(out_403["rejected"])
+            self.assertEqual(out_403["ledger_status"], runtime_ledger.STATUS_FAILED_DEFINITE)
+            self.assertIn("react_rejected_http_403", out_403["error"])
+
+            # 5c: HTTP 200 JSON with non-zero status_code -> FAILED_DEFINITE exit 4
+            xhr_nz = [
+                {"method": "Network.requestWillBeSent", "params": {"requestId": "req_rx_nz", "request": {"method": "POST", "url": "https://imapi.douyin.com/v1/message/property"}}},
+                {"method": "Network.responseReceived", "params": {"requestId": "req_rx_nz", "response": {"status": 200, "url": "https://imapi.douyin.com/v1/message/property", "headers": {"content-type": "application/json"}}}},
+                {"method": "Network.loadingFinished", "params": {"requestId": "req_rx_nz"}},
+            ]
+            cdp_nz = self._make_react_cdp(
+                badge_results=[
+                    {"menu_open": True, "has_reaction_badge": False, "badge_count": 0, "badge_text": ""},
+                    {"menu_open": False, "has_reaction_badge": False, "badge_count": 0, "badge_text": ""},
+                ],
+                emit_events_on_click=xhr_nz,
+                mock_bodies={"req_rx_nz": {"body": json.dumps({"status_code": 7001, "status_msg": "操作失败"}), "base64Encoded": False}},
+            )
+            with mock.patch("douyin_bot.features.chat.messages.collect_chat_messages", return_value=self._fake_msgs("7000000000000000820")), \
+                 mock.patch("douyin_bot.features.chat.messages.open_message_context_menu", return_value=self._fake_menu()), \
+                 mock.patch("douyin_bot.features.chat.messages.time.sleep", return_value=None), \
+                 mock.patch("douyin_bot.runtime.interact.clear_element_tag"), \
+                 mock.patch("douyin_bot.runtime.safety.capture_visible_toast", return_value=""), \
+                 mock.patch("douyin_bot.runtime.guards.evaluate_write_safety_guards", return_value={"ok": True, "blocked_by": []}), \
+                 mock.patch("douyin_bot.runtime.guards.record_write_fuse_event"), \
+                 mock.patch("douyin_bot.runtime.diag.capture_failure_diag", return_value={}):
+                out_nz, code_nz = dchat.run_chat_react(
+                    "示例好友",
+                    target_query="last_other",
+                    emoji_query="赞",
+                    send=True,
+                    task_id="t_react_rej_nz",
+                    db_path=db_path,
+                    send_env_file=env_path,
+                    connect_chat_fn=lambda **_kw: (cdp_nz, {"created": False}),
+                    health_check_fn=lambda _c: self._fake_health(),
+                    ensure_open_fn=lambda _c, _name: {"ok": True, "already_open": True},
+                )
+            self.assertEqual(code_nz, EXIT_FAILED_DEFINITE)
+            self.assertFalse(out_nz["ok"] or out_nz["reacted"] or out_nz["verified"])
+            self.assertTrue(out_nz["rejected"])
+            self.assertEqual(out_nz["ledger_status"], runtime_ledger.STATUS_FAILED_DEFINITE)
+            self.assertIn("react_rejected_code_7001", out_nz["error"])
+
+            # 5d: Pre-click failure (emoji_reaction_not_found -> dispatched=False) -> FAILED_DEFINITE exit 4
+            cdp_pre = _FakeCDP()
+            with mock.patch("douyin_bot.features.chat.messages.collect_chat_messages", return_value=self._fake_msgs("7000000000000000826")), \
+                 mock.patch("douyin_bot.features.chat.messages.open_message_context_menu", return_value=self._fake_menu()), \
+                 mock.patch("douyin_bot.features.chat.messages.time.sleep", return_value=None), \
+                 mock.patch("douyin_bot.runtime.interact.clear_element_tag"), \
+                 mock.patch("douyin_bot.runtime.guards.evaluate_write_safety_guards", return_value={"ok": True, "blocked_by": []}), \
+                 mock.patch("douyin_bot.runtime.diag.capture_failure_diag", return_value={}):
+                out_pre, code_pre = dchat.run_chat_react(
+                    "示例好友",
+                    target_query="last_other",
+                    emoji_query="不存在的表情",
+                    send=True,
+                    task_id="t_react_pre_fail",
+                    db_path=db_path,
+                    send_env_file=env_path,
+                    connect_chat_fn=lambda **_kw: (cdp_pre, {"created": False}),
+                    health_check_fn=lambda _c: self._fake_health(),
+                    ensure_open_fn=lambda _c, _name: {"ok": True, "already_open": True},
+                )
+            self.assertEqual(code_pre, EXIT_FAILED_DEFINITE)
+            self.assertFalse(out_pre["ok"] or out_pre["reacted"] or out_pre["dispatched"])
+            self.assertEqual(out_pre["ledger_status"], runtime_ledger.STATUS_FAILED_DEFINITE)
+
+            # 5e: Captcha Toast -> UNKNOWN_NEED_AUDIT + PAUSED_FOR_HUMAN, exit 3 (runs last as it pauses FSM)
+            cdp_cap = self._make_react_cdp(
+                badge_results=[
+                    {"menu_open": True, "has_reaction_badge": False, "badge_count": 0, "badge_text": ""},
+                    {"menu_open": False, "has_reaction_badge": False, "badge_count": 0, "badge_text": ""},
+                ]
+            )
+            with mock.patch("douyin_bot.features.chat.messages.collect_chat_messages", return_value=self._fake_msgs("7000000000000000821")), \
+                 mock.patch("douyin_bot.features.chat.messages.open_message_context_menu", return_value=self._fake_menu()), \
+                 mock.patch("douyin_bot.features.chat.messages.time.sleep", return_value=None), \
+                 mock.patch("douyin_bot.runtime.interact.clear_element_tag"), \
+                 mock.patch("douyin_bot.runtime.safety.capture_visible_toast", return_value="请完成安全验证"), \
+                 mock.patch("douyin_bot.runtime.guards.evaluate_write_safety_guards", return_value={"ok": True, "blocked_by": []}), \
+                 mock.patch("douyin_bot.runtime.guards.record_write_fuse_event"), \
+                 mock.patch("douyin_bot.runtime.diag.capture_failure_diag", return_value={}):
+                out_c, code_c = dchat.run_chat_react(
+                    "示例好友",
+                    target_query="last_other",
+                    emoji_query="赞",
+                    send=True,
+                    task_id="t_react_captcha",
+                    db_path=db_path,
+                    send_env_file=env_path,
+                    connect_chat_fn=lambda **_kw: (cdp_cap, {"created": False}),
+                    health_check_fn=lambda _c: self._fake_health(),
+                    ensure_open_fn=lambda _c, _name: {"ok": True, "already_open": True},
+                )
+            self.assertEqual(code_c, EXIT_CAPTCHA_OR_AUTH)
+            self.assertFalse(out_c["ok"] or out_c["reacted"] or out_c["verified"])
+            self.assertEqual(out_c["fsm_state"], "PAUSED_FOR_HUMAN")
+            self.assertEqual(out_c["ledger_status"], runtime_ledger.STATUS_UNKNOWN_NEED_AUDIT)
+
+    def test_cli_chat_react_forwards_task_id_skips_confirmed_and_conservative_audit(self):
+        """Scenario 6: CLI chat-react parses & forwards --task-id/--audit-retry/--max-attempts, skips CONFIRMED, blocks UNKNOWN, and fails closed on --audit-retry."""
+        parser = self.ctl.build_parser()
+        args = parser.parse_args([
+            "chat-react", "示例好友",
+            "--target", "last_other",
+            "--emoji", "赞",
+            "--task-id", "t_cli_rx_1",
+            "--audit-retry",
+            "--max-attempts", "3",
+            "--send",
+        ])
+        self.assertEqual(args.task_id, "t_cli_rx_1")
+        self.assertTrue(args.audit_retry)
+        self.assertEqual(args.max_attempts, 3)
+        self.assertTrue(args.send)
+
+        with tempfile.TemporaryDirectory() as td:
+            db_path, env_path = self._init_live_env(Path(td))
+            connect_spy = mock.MagicMock(side_effect=AssertionError("must not open CDP on ledger precheck skip/block"))
+
+            # 1) Forwarding check via cmd_chat_react
+            run_spy = mock.MagicMock(return_value=({"ok": True, "reacted": True, "task_id": "t_cli_rx_1"}, EXIT_OK))
+            buf_fwd = io.StringIO()
+            with mock.patch("douyin_bot.features.chat.actions.run_chat_react", run_spy), \
+                 mock.patch.object(self.ctl, "STATE_DB", db_path), \
+                 mock.patch.object(self.ctl, "SEND_ENV_FILE", env_path), \
+                 mock.patch("sys.stdout", buf_fwd):
+                with self.assertRaises(SystemExit) as cm_fwd:
+                    self.ctl.cmd_chat_react(args)
+            self.assertEqual(cm_fwd.exception.code, EXIT_OK)
+            _, kw = run_spy.call_args
+            self.assertEqual(kw["task_id"], "t_cli_rx_1")
+            self.assertTrue(kw["audit_retry"])
+            self.assertEqual(kw["max_attempts"], 3)
+
+            # 2) Pre-existing CONFIRMED row -> CLI skips idempotently with exit 0 & ZERO CDP
+            runtime_ledger.claim("t_cli_rx_done", "示例好友:last_other:赞", "chat_react", db_path=db_path)
+            runtime_ledger.mark("t_cli_rx_done", "示例好友:last_other:赞", "chat_react", runtime_ledger.STATUS_CONFIRMED, cid="7000000000000000822", db_path=db_path)
+            buf_done = io.StringIO()
+            with mock.patch.object(self.ctl, "STATE_DB", db_path), \
+                 mock.patch.object(self.ctl, "SEND_ENV_FILE", env_path), \
+                 mock.patch.object(self.ctl, "connect_chat_hydrated", connect_spy), \
+                 mock.patch("sys.stdout", buf_done):
+                with self.assertRaises(SystemExit) as cm_done:
+                    self.ctl.cmd_chat_react(parser.parse_args(["chat-react", "示例好友", "--target", "last_other", "--emoji", "赞", "--task-id", "t_cli_rx_done", "--send"]))
+            self.assertEqual(cm_done.exception.code, EXIT_OK)
+            out_done = json.loads(buf_done.getvalue())
+            self.assertTrue(out_done["ok"] and out_done["skipped"])
+            self.assertEqual(out_done["ledger_status"], runtime_ledger.STATUS_CONFIRMED)
+            connect_spy.assert_not_called()
+
+            # 3) Pre-existing UNKNOWN_NEED_AUDIT row without --audit-retry -> blocks exit 6 & ZERO CDP
+            runtime_ledger.claim("t_cli_rx_unk", "示例好友:last_other:赞", "chat_react", db_path=db_path)
+            runtime_ledger.mark("t_cli_rx_unk", "示例好友:last_other:赞", "chat_react", runtime_ledger.STATUS_UNKNOWN_NEED_AUDIT, cid="7000000000000000823", db_path=db_path)
+            buf_unk = io.StringIO()
+            with mock.patch.object(self.ctl, "STATE_DB", db_path), \
+                 mock.patch.object(self.ctl, "SEND_ENV_FILE", env_path), \
+                 mock.patch.object(self.ctl, "connect_chat_hydrated", connect_spy), \
+                 mock.patch("sys.stdout", buf_unk):
+                with self.assertRaises(SystemExit) as cm_unk:
+                    self.ctl.cmd_chat_react(parser.parse_args(["chat-react", "示例好友", "--target", "last_other", "--emoji", "赞", "--task-id", "t_cli_rx_unk", "--send"]))
+            self.assertEqual(cm_unk.exception.code, EXIT_UNKNOWN_AUDIT)
+            out_unk = json.loads(buf_unk.getvalue())
+            self.assertFalse(out_unk["ok"] or out_unk["reacted"])
+            self.assertEqual(out_unk["ledger_status"], runtime_ledger.STATUS_UNKNOWN_NEED_AUDIT)
+            connect_spy.assert_not_called()
+
+            # 4) Conservative _audit_remote with --audit-retry -> fail closed exit 6, NEVER double-clicks/toggles off
+            react_spy = mock.MagicMock(side_effect=AssertionError("must never blind-retry toggle emoji reaction"))
+            with mock.patch("douyin_bot.features.chat.actions.react_to_message_in_open_chat", react_spy), \
+                 mock.patch("douyin_bot.runtime.guards.evaluate_write_safety_guards", return_value={"ok": True, "blocked_by": []}):
+                out_ar, code_ar = dchat.run_chat_react(
+                    "示例好友",
+                    target_query="last_other",
+                    emoji_query="赞",
+                    send=True,
+                    task_id="t_cli_rx_unk",
+                    audit_retry=True,
+                    db_path=db_path,
+                    send_env_file=env_path,
+                    connect_chat_fn=lambda **_kw: (_FakeCDP(), {"created": False}),
+                    health_check_fn=lambda _c: self._fake_health(),
+                    ensure_open_fn=lambda _c, _name: {"ok": True, "already_open": True},
+                )
+            self.assertEqual(code_ar, EXIT_UNKNOWN_AUDIT)
+            self.assertFalse(out_ar["ok"] or out_ar["reacted"])
+            self.assertEqual(out_ar["error"], "audit_inconclusive_reaction_toggle_unsafe")
+            self.assertEqual(out_ar["ledger_status"], runtime_ledger.STATUS_UNKNOWN_NEED_AUDIT)
+            react_spy.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()
