@@ -12,6 +12,7 @@ douyin_bot.features.chat.actions — High-level /chat workflows powered by `Writ
 from __future__ import annotations
 
 import base64
+import datetime as _dt
 import random
 import re
 import time
@@ -115,6 +116,81 @@ def _check_chat_tab_safety(
     return {"ok": True, "url": health.get("url", ""), "page": health}
 
 
+_AUDIT_MESSAGE_LIMIT = 15
+_AUDIT_CLOCK_TOLERANCE_S = 15.0
+_ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200d\ufeff]")
+_ISO_TS_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}:\d{2})(?:\.(\d+))?(Z|z|[+-]\d{2}:?\d{2})?$")
+
+
+def _normalize_audit_text(text: Any) -> str:
+    return _ZERO_WIDTH_RE.sub("", str(text or "")).replace("\r\n", "\n").replace("\r", "\n").strip()
+
+
+def _parse_timestamp_epoch(raw: Any, *, naive_is_utc: bool = False) -> Optional[float]:
+    """Parse Unix epoch (s/ms) or full YYYY-MM-DD HH:MM:SS / ISO timestamp into UTC epoch seconds."""
+    if raw is None or raw == "" or isinstance(raw, bool):
+        return None
+    epoch_sec: Optional[float] = None
+    if isinstance(raw, (int, float)):
+        val = float(raw)
+        epoch_sec = val / 1000.0 if val > 1e12 else val
+    elif isinstance(raw, str) and (s := raw.strip()):
+        if re.fullmatch(r"\d{10,13}(?:\.\d+)?", s):
+            val = float(s)
+            epoch_sec = val / 1000.0 if val > 1e12 else val
+        elif m := _ISO_TS_RE.match(s):
+            frac, tz_part = (m.group(3) or "")[:6], m.group(4) or ""
+            tz_norm = "+00:00" if tz_part.upper() == "Z" else (f"{tz_part[:3]}:{tz_part[3:]}" if len(tz_part) == 5 and ":" not in tz_part else tz_part)
+            try:
+                dt = _dt.datetime.fromisoformat(f"{m.group(1)}T{m.group(2)}" + (f".{frac}" if frac else "") + tz_norm)
+                if dt.tzinfo is None and naive_is_utc:
+                    dt = dt.replace(tzinfo=_dt.timezone.utc)
+                epoch_sec = dt.timestamp()
+            except (OverflowError, OSError, ValueError):
+                return None
+    return epoch_sec if (epoch_sec is not None and 1_000_000_000.0 <= epoch_sec <= 4_102_444_800.0) else None
+
+
+def _extract_ledger_attempt_epoch(existing_row: Optional[Dict[str, Any]]) -> Optional[float]:
+    if not isinstance(existing_row, dict):
+        return None
+    return next((ep for k in ("created_at", "updated_at") if (ep := _parse_timestamp_epoch(existing_row.get(k), naive_is_utc=True)) is not None), None)
+
+
+def _extract_message_epoch(msg: Any) -> Optional[float]:
+    if not isinstance(msg, dict):
+        return None
+    return next((ep for k in ("created_at", "create_time", "timestamp", "ts", "time") if (ep := _parse_timestamp_epoch(msg.get(k), naive_is_utc=False)) is not None), None)
+
+
+def _is_image_message(msg: Any) -> bool:
+    if not isinstance(msg, dict):
+        return False
+    if str(msg.get("kind") or "").strip().lower() == "image":
+        return True
+    raw_type = msg.get("msg_type")
+    if isinstance(raw_type, bool) or raw_type is None:
+        return False
+    try:
+        return int(raw_type) in (27, 111)
+    except (TypeError, ValueError):
+        return False
+
+
+def _is_delivered_own_message(msg: Any) -> bool:
+    return isinstance(msg, dict) and bool(msg.get("is_from_me")) and not any(msg.get(k) for k in ("has_failed_icon", "is_sending", "is_recalled"))
+
+
+def _text_matches_audit(msg: Any, expected_text: str, mentions: List[str]) -> bool:
+    if not isinstance(msg, dict) or _is_image_message(msg):
+        return False
+    norm_msg, norm_exp = _normalize_audit_text(msg.get("text")), _normalize_audit_text(expected_text)
+    clean_m = [mc for m in (mentions or []) if (mc := str(m or "").strip().lstrip("@").strip())]
+    if norm_exp:
+        return norm_msg == norm_exp or bool(clean_m and norm_msg.endswith(norm_exp) and all(f"@{m}" in norm_msg for m in clean_m))
+    return bool(clean_m and norm_msg and all(f"@{m}" in norm_msg for m in clean_m))
+
+
 def send_chat_message(
     chat: str,
     *,
@@ -208,28 +284,95 @@ def send_chat_message(
         return c
 
     def _audit_remote(ctx: WriteWorkflowContext) -> Dict[str, Any]:
+        def _confirmed(cid_val: Any, detail: str) -> Dict[str, Any]:
+            mid = str(cid_val or "").strip()
+            return {"confirmed": True, "cid": mid or None, "detail": detail, "matched_msg_id": mid}
+
+        def _inconclusive(detail: str, *, error: str = "audit_inconclusive", **extra: Any) -> Dict[str, Any]:
+            return {"confirmed": False, "absent": False, "error": error, "detail": detail, "exit_code": EXIT_UNKNOWN_AUDIT, **extra}
+
         opened = _ensure_open(ctx.cdp, chat)
         ctx.extra["opened"] = opened
-        if not opened.get("ok"):
-            return {
-                "error": opened.get("error") or "chat_open_failed",
-                "exit_code": EXIT_FAILED_DEFINITE,
-                "chat_open": opened,
-            }
-        if clean_text:
-            recent = collect_chat_messages(ctx.cdp, chat, limit=15)
-            if recent.get("ok"):
-                matched = next(
-                    (m for m in reversed(recent.get("messages") or []) if m.get("is_from_me") and str(m.get("text") or "").strip() == clean_text.strip()),
-                    None,
-                )
-                if matched:
-                    return {
-                        "confirmed": True,
-                        "cid": str(matched.get("msg_id") or "") or None,
-                        "detail": "audit_confirmed_present_in_chat",
-                        "matched_msg_id": matched.get("msg_id") or "",
-                    }
+        if not isinstance(opened, dict) or not opened.get("ok"):
+            open_err = str(opened.get("error") or "") if isinstance(opened, dict) else ""
+            return _inconclusive("audit_chat_read_failed", error=open_err or "audit_chat_read_failed", chat_open=opened)
+
+        recent = collect_chat_messages(ctx.cdp, chat, limit=_AUDIT_MESSAGE_LIMIT)
+        if not isinstance(recent, dict) or not recent.get("ok"):
+            read_err = str(recent.get("error") or "collect_messages_failed") if isinstance(recent, dict) else "collect_messages_failed"
+            return _inconclusive(read_err, error="audit_chat_read_failed", chat_read=recent)
+
+        existing_row = ctx.existing_ledger_row or {}
+        existing_cid = str(existing_row.get("cid") or "").strip()
+        is_partial_image_text = "image_confirmed_text_unverified" in str(existing_row.get("detail") or "")
+        attempt_epoch = _extract_ledger_attempt_epoch(existing_row)
+        window_start = (attempt_epoch - _AUDIT_CLOCK_TOLERANCE_S) if attempt_epoch is not None else None
+
+        messages = list(recent.get("messages") or [])
+        msg_epochs: List[Optional[float]] = [_extract_message_epoch(m) for m in messages]
+        matched_img = matched_text = matched_cid_msg = None
+        has_inflight_own = has_ambiguous_own_media = False
+
+        for msg, ts in reversed(list(zip(messages, msg_epochs))):
+            if not isinstance(msg, dict) or not msg.get("is_from_me"):
+                continue
+            if msg.get("is_sending"):
+                has_inflight_own = True
+            if not _is_delivered_own_message(msg):
+                continue
+            if existing_cid and matched_cid_msg is None and str(msg.get("msg_id") or "").strip() == existing_cid:
+                matched_cid_msg = msg
+            if window_start is not None and ts is not None and ts >= window_start:
+                if matched_img is None and _is_image_message(msg):
+                    matched_img = msg
+                if matched_text is None and has_text_payload and _text_matches_audit(msg, clean_text, clean_mentions):
+                    matched_text = msg
+                if str(msg.get("kind") or "").strip().lower() == "other":
+                    has_ambiguous_own_media = True
+
+        # Partial image_text (Phase A image already confirmed): NEVER return absent: True (would duplicate image!).
+        if is_partial_image_text:
+            if matched_text is not None:
+                return _confirmed(matched_text.get("msg_id") or existing_cid, "audit_confirmed_image_text_present")
+            return _inconclusive("image_confirmed_text_unverified:refuse_auto_retry_to_avoid_duplicate_image", error="audit_inconclusive_partial_image_text")
+
+        if modality == "image" and matched_cid_msg is not None and _is_image_message(matched_cid_msg):
+            return _confirmed(existing_cid, "audit_confirmed_image_by_cid")
+        if modality == "text" and matched_cid_msg is not None and _text_matches_audit(matched_cid_msg, clean_text, clean_mentions):
+            return _confirmed(existing_cid, "audit_confirmed_by_cid")
+        if attempt_epoch is None or window_start is None:
+            return _inconclusive("audit_inconclusive:missing_ledger_timestamp")
+
+        if modality == "image":
+            if matched_img is not None:
+                return _confirmed(matched_img.get("msg_id"), "audit_confirmed_image_present")
+        elif modality == "image_text":
+            if matched_img is not None and matched_text is not None:
+                return _confirmed(matched_text.get("msg_id") or matched_img.get("msg_id"), "audit_confirmed_image_text_present")
+            if matched_img is not None:
+                return _inconclusive("audit_found_image_without_text:refuse_auto_retry_to_avoid_duplicate_image", error="audit_inconclusive_partial_image_text")
+            if matched_text is not None:
+                return _inconclusive("audit_found_text_without_image")
+        elif matched_text is not None:
+            return _confirmed(matched_text.get("msg_id"), "audit_confirmed_present_in_chat")
+
+        # Strict fail-closed proof of absence before releasing ledger row for retry
+        if has_inflight_own or recent.get("degraded"):
+            return _inconclusive("audit_inconclusive:inflight_or_degraded")
+        total_dom_boxes = int(recent.get("total_dom_boxes") or len(messages))
+        if not messages:
+            return {"absent": True, "detail": "audit_confirmed_absent"} if (modality == "text" and total_dom_boxes == 0) else _inconclusive("audit_inconclusive:no_messages_timestamp_evidence")
+        if any(ts is None for ts in msg_epochs):
+            return _inconclusive("audit_inconclusive:missing_message_timestamps")
+
+        earliest_ts = min(ts for ts in msg_epochs if ts is not None)
+        if modality in ("image", "image_text"):
+            if has_ambiguous_own_media or earliest_ts >= window_start:
+                reason = "ambiguous_own_media_in_window" if has_ambiguous_own_media else "insufficient_image_window_coverage"
+                return _inconclusive(f"audit_inconclusive:{reason}")
+            return {"absent": True, "detail": "audit_confirmed_absent"}
+        if (len(messages) >= _AUDIT_MESSAGE_LIMIT or total_dom_boxes > len(messages)) and earliest_ts >= window_start:
+            return _inconclusive("audit_inconclusive:window_truncated")
         return {"absent": True, "detail": "audit_confirmed_absent"}
 
     def _locate_and_prepare(ctx: WriteWorkflowContext) -> Dict[str, Any]:
