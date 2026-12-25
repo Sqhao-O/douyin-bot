@@ -13,12 +13,13 @@ from __future__ import annotations
 
 import base64
 import random
+import re
 import time
 import urllib.parse
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
-from douyin_bot.adapters.douyin import endpoints, evidence
+from douyin_bot.adapters.douyin import endpoints, errors, evidence
 from douyin_bot.runtime import cdp as cdp_rt
 from douyin_bot.runtime import config, db, diag, guards, interact, ledger, safety
 from douyin_bot.runtime.io_contract import (
@@ -55,6 +56,9 @@ from .helpers import (
 )
 from .inbox import _default_health_check, ensure_conversation_open
 from .messages import (
+    _RECALL_REJECT_TOAST_RE,
+    _is_msg_recalled,
+    _probe_recall_notice,
     collect_chat_messages,
     react_to_message_in_open_chat,
     recall_message_in_open_chat,
@@ -782,8 +786,95 @@ def run_chat_recall(
         chat_ensured = ensured or {}
         return c
 
-    def _locate(ctx: WriteWorkflowContext) -> Dict[str, Any]:
+    def _audit_remote(ctx: WriteWorkflowContext) -> Dict[str, Any]:
+        q_clean = str(target_query or "").strip()
+        explicit_query_mid = q_clean if re.fullmatch(r"\d{15,22}", q_clean) else ""
+        existing_cid = str((ctx.existing_ledger_row or {}).get("cid") or "").strip()
+        if explicit_query_mid and existing_cid and explicit_query_mid != existing_cid:
+            return {
+                "error": "audit_inconclusive_target_mid_mismatch",
+                "detail": f"explicit_target_mid={explicit_query_mid} != ledger_cid={existing_cid}",
+                "exit_code": EXIT_UNKNOWN_AUDIT,
+            }
+        audit_mid = explicit_query_mid or existing_cid
+        if not audit_mid:
+            return {
+                "error": "audit_inconclusive_missing_explicit_msg_id",
+                "detail": "cannot safely audit or retry chat-recall without explicit msg_id or recorded ledger cid",
+                "exit_code": EXIT_UNKNOWN_AUDIT,
+            }
+
         opened = _ensure_open(ctx.cdp, chat)
+        ctx.extra["opened"] = opened
+        if not opened.get("ok"):
+            return {
+                "error": opened.get("error") or "chat_open_failed",
+                "exit_code": EXIT_UNKNOWN_AUDIT,
+                "chat_open": opened,
+            }
+
+        audit_limit = 30
+        recent = collect_chat_messages(ctx.cdp, chat, limit=audit_limit)
+        if not isinstance(recent, dict) or not recent.get("ok") or not isinstance(recent.get("messages"), list):
+            return {
+                "error": (recent.get("error") if isinstance(recent, dict) else None) or "audit_collect_messages_failed",
+                "exit_code": EXIT_UNKNOWN_AUDIT,
+            }
+
+        msgs = recent["messages"]
+        matched = [m for m in msgs if str(m.get("msg_id") or "").strip() == audit_mid]
+        if matched:
+            if all(_is_msg_recalled(m) for m in matched):
+                return {
+                    "confirmed": True,
+                    "cid": audit_mid,
+                    "detail": "audit_confirmed_recalled_in_chat",
+                    "matched_msg_id": audit_mid,
+                }
+            if not any(m.get("is_from_me") for m in matched):
+                return {
+                    "error": "audit_inconclusive_target_not_from_me",
+                    "detail": f"target_mid={audit_mid} is not marked is_from_me",
+                    "exit_code": EXIT_UNKNOWN_AUDIT,
+                }
+            # Pin retry strictly to audit_mid so relative queries like `last_me` can never drift to another message.
+            ctx.extra["resolved_target_query"] = audit_mid
+            return {
+                "absent": True,
+                "detail": f"audit_confirmed_target_still_present:{audit_mid}",
+                "target_mid": audit_mid,
+            }
+
+        total_dom_boxes = int(recent.get("total_dom_boxes") or len(msgs))
+        reliable_small_chat = (0 < len(msgs) < audit_limit) and (total_dom_boxes < audit_limit)
+        reliable_empty_with_notice = (len(msgs) == 0) and bool(_probe_recall_notice(ctx.cdp).get("has_recall_notice"))
+        reliable_id_range = False
+        if re.fullmatch(r"\d{15,22}", audit_mid):
+            audit_mid_int = int(audit_mid)
+            numeric_ids = [
+                int(mid_s)
+                for m in msgs
+                if re.fullmatch(r"\d{15,22}", (mid_s := str(m.get("msg_id") or "").strip()))
+            ]
+            if numeric_ids and min(numeric_ids) < audit_mid_int:
+                reliable_id_range = True
+
+        if reliable_small_chat or reliable_empty_with_notice or reliable_id_range:
+            return {
+                "confirmed": True,
+                "cid": audit_mid,
+                "detail": "audit_confirmed_absent_from_chat",
+                "target_mid": audit_mid,
+            }
+        return {
+            "error": "audit_inconclusive_target_outside_window",
+            "detail": f"target_mid={audit_mid} missing from recent {len(msgs)} messages without reliable coverage",
+            "exit_code": EXIT_UNKNOWN_AUDIT,
+        }
+
+    def _locate(ctx: WriteWorkflowContext) -> Dict[str, Any]:
+        opened = ctx.extra.get("opened") or _ensure_open(ctx.cdp, chat)
+        ctx.extra["opened"] = opened
         if not opened.get("ok"):
             d = {} if "diag_screenshot" in opened else diag.capture_failure_diag(ctx.cdp, "chat_recall_open_failed", hint={"chat": chat})
             return {
@@ -800,30 +891,99 @@ def run_chat_recall(
         return {"ok": bool(res.get("ok")), "error": res.get("error"), "exit_code": ec, "skip_diag": True, "payload": {**res, "blocked_by": blocked_by}}
 
     def _dispatch(ctx: WriteWorkflowContext) -> Dict[str, Any]:
-        res = recall_message_in_open_chat(ctx.cdp, chat_name=chat, target_query=target_query, dry_run=False)
+        effective_target = str(ctx.extra.get("resolved_target_query") or target_query)
+        res = recall_message_in_open_chat(ctx.cdp, chat_name=chat, target_query=effective_target, dry_run=False)
         is_other = res.get("error") == "cannot_recall_other_users_message"
-        dispatched = bool((res.get("ok") or res.get("recalled")) and not is_other)
+        if "dispatched" in res:
+            dispatched = bool(res.get("dispatched")) and not is_other
+        else:
+            dispatched = bool((res.get("ok") or res.get("recalled")) and not is_other)
         ec = EXIT_INVALID_ARG if is_other else EXIT_FAILED_DEFINITE
         if not dispatched and ec == EXIT_FAILED_DEFINITE and "diag_screenshot" not in res:
             res.update(diag.capture_failure_diag(ctx.cdp, "chat_recall_failed", hint={"chat": chat, "error": res.get("error", "")}))
         if not dispatched:
-            db.log_event("WARN", "chat_recall", f"chat={chat} target={target_query} ok=False err={res.get('error', '')}", db_path=ctx.db_path)
+            db.log_event("WARN", "chat_recall", f"chat={chat} target={effective_target} ok=False err={res.get('error', '')}", db_path=ctx.db_path)
         return {"dispatched": dispatched, "error": res.get("error"), "exit_code": ec, "skip_diag": True, "res": res, "payload": res}
 
     def _verify(ctx: WriteWorkflowContext, disp: Dict[str, Any]) -> Dict[str, Any]:
         res = dict(disp.get("res") or {})
-        ok = bool(res.get("ok"))
-        toast = "" if ok else safety.capture_visible_toast(ctx.cdp)
-        is_rl = bool(toast and safety.RATE_LIMIT_MSG_RE.search(toast))
-        if not ok and "diag_screenshot" not in res:
-            res.update(diag.capture_failure_diag(ctx.cdp, "chat_recall_failed", hint={"chat": chat, "error": res.get("error", "")}))
-        db.log_event("INFO" if ok else "WARN", "chat_recall", f"chat={chat} target={target_query} ok={ok} err={res.get('error', '')}", db_path=ctx.db_path)
+        ok = bool(res.get("ok") and res.get("recalled", res.get("ok")))
+        target_mid = str(res.get("target_mid") or res.get("target_msg_id") or "").strip() or None
+        toast = str(res.get("toast_text") or "").strip()
+        if not ok and not toast:
+            toast = safety.capture_visible_toast(ctx.cdp)
+            if toast:
+                res["toast_text"] = toast
+
+        toast_cls = errors.classify_toast(toast, domain="chat") if toast else {}
+        is_cap = bool(res.get("captcha_or_auth") or toast_cls.get("pause_for_human"))
+        is_rl = bool(
+            res.get("rate_limited")
+            or toast_cls.get("is_rate_limited")
+            or (toast and safety.RATE_LIMIT_MSG_RE.search(toast))
+        )
+        explicit_reject = bool(
+            not ok
+            and not is_cap
+            and (
+                res.get("rejected")
+                or is_rl
+                or toast_cls.get("is_definite_failure")
+                or (toast and _RECALL_REJECT_TOAST_RE.search(toast))
+            )
+        )
+
+        if ok:
+            status = ledger.STATUS_CONFIRMED
+            detail = f"recalled:{target_mid}" if target_mid else "recalled"
+            err_code = ""
+            exit_code = EXIT_OK
+        elif is_cap:
+            status = ledger.STATUS_UNKNOWN_NEED_AUDIT
+            detail = str(res.get("error") or f"recall_captcha_or_auth:{toast[:120]}")
+            err_code = str(res.get("error") or "recall_captcha_or_auth")
+            exit_code = EXIT_CAPTCHA_OR_AUTH
+        elif explicit_reject:
+            status = ledger.STATUS_FAILED_DEFINITE
+            detail = str(
+                res.get("reject_reason")
+                or res.get("error")
+                or (f"recall_rejected_toast:{toast[:120]}" if toast else "recall_rejected")
+            )
+            err_code = str(res.get("reject_reason") or res.get("error") or "recall_rejected")
+            exit_code = EXIT_FAILED_DEFINITE
+        else:
+            status = ledger.STATUS_UNKNOWN_NEED_AUDIT
+            detail = str(res.get("error") or "recall_verify_timeout")
+            err_code = str(res.get("error") or "recall_verify_timeout")
+            exit_code = EXIT_UNKNOWN_AUDIT
+
+        res["recalled"] = bool(ok)
+        res["verified"] = bool(ok)
+        res["rejected"] = bool(explicit_reject)
+        if target_mid:
+            res.setdefault("target_mid", target_mid)
+            res.setdefault("target_msg_id", target_mid)
+
+        if not ok and not is_cap and "diag_screenshot" not in res:
+            res.update(diag.capture_failure_diag(ctx.cdp, "chat_recall_failed", hint={"chat": chat, "error": err_code}))
+        db.log_event(
+            "INFO" if ok else "WARN",
+            "chat_recall",
+            f"chat={chat} target={target_query} status={status} ok={ok} mid={target_mid or ''} err={err_code}",
+            db_path=ctx.db_path,
+        )
         return {
-            "status": ledger.STATUS_CONFIRMED if ok else ledger.STATUS_FAILED_DEFINITE,
-            "detail": "recalled" if ok else str(res.get("error") or "chat_recall_failed"),
-            "error": res.get("error") or "chat_recall_failed",
+            "status": status,
+            "cid": target_mid,
+            "detail": detail[:500],
+            "error": err_code or "chat_recall_failed",
+            "captcha_or_auth": is_cap,
+            "pause_action": "chat_recall_captcha_or_auth",
+            "pause_detail": f"action=chat_recall target={chat}:{target_query} toast={toast[:120]}",
             "rate_limited": is_rl,
-            "cooldown_reason": f"chat_recall:{toast}" if is_rl else "",
+            "cooldown_reason": f"chat_recall:{toast or err_code}" if is_rl else "",
+            "exit_code": exit_code,
             "skip_diag": True,
             "payload": res,
         }
@@ -832,7 +992,7 @@ def run_chat_recall(
         payload["chat"] = chat
         payload["chat_tab_created"] = bool(chat_ensured.get("created", False))
         _normalize_gate_block_payload(ctx, payload, code)
-        if "recalled" not in payload and code in (EXIT_BLOCKED_GATE, EXIT_CAPTCHA_OR_AUTH):
+        if "recalled" not in payload and code != EXIT_OK:
             payload["recalled"] = False
         return payload, code
 
@@ -856,6 +1016,7 @@ def run_chat_recall(
     return wf.run(
         open_session=_open_session,
         safety_check=lambda ctx: _check_chat_tab_safety(ctx, health_check_fn),
+        audit_remote=_audit_remote,
         locate_and_prepare=_locate,
         dispatch=_dispatch,
         verify=_verify,

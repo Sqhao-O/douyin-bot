@@ -1054,6 +1054,7 @@
       flight_status: fiber ? fiber.flight_status : null,
       server_status: fiber ? fiber.server_status : null,
       is_delivered: delivered,
+      is_recalled: Boolean(fiber && fiber.is_recalled),
       is_sending: isSending,
       has_failed_icon: hasFailedIcon,
       send_response_status: fiber ? fiber.send_response_status : null,

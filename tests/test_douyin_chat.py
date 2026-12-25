@@ -3660,5 +3660,817 @@ class TestIssue3ChatWriteGateStrictExitCodes(unittest.TestCase):
             self.assertFalse(out_rc["sent"])
 
 
+class TestIssue18ChatRecallVerificationAndIdempotency(unittest.TestCase):
+    """Issue #18 regressions: baseline notice delta, strict target disappearance, UNKNOWN_NEED_AUDIT(6), conservative audit, and CLI --task-id."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.ctl = _load_douyin_ctl_module()
+
+    def _init_live_env(self, td: Path, chat_name: str = "示例好友"):
+        db_path = td / "state.db"
+        env_path = td / "send.env"
+        _init_temp_state_db(db_path)
+        runtime_ledger.init_schema(db_path)
+        env_path.write_text("DOUYIN_BOT_ALLOW_SEND=1\nSEESTARS_ALLOW_SEND=1\n", encoding="utf-8")
+        con = sqlite3.connect(str(db_path))
+        try:
+            con.execute("INSERT OR IGNORE INTO allowed_chats(chat_name, note) VALUES(?, 'test')", (chat_name,))
+            con.commit()
+        finally:
+            con.close()
+        return db_path, env_path
+
+    @staticmethod
+    def _fake_menu():
+        return {
+            "ok": True,
+            "nonce": "trecall12345",
+            "buttons": [
+                {"idx": 0, "label": "回复", "x": 200.0, "y": 200.0},
+                {"idx": 1, "label": "撤回", "x": 200.0, "y": 230.0},
+            ],
+            "emojis": [],
+        }
+
+    @staticmethod
+    def _fake_health():
+        return {"logged_in": True, "captcha_detected": False, "url": "https://www.douyin.com/chat", "title": "示例好友"}
+
+    def _make_recall_cdp(self, notice_results, confirm_pt=None, emit_events_on_click=None):
+        """Build a _FakeCDP responding to _CHECK_RECALL_NOTICE_JS and _FIND_RECALL_CONFIRM_JS."""
+        from douyin_bot.features.chat import messages as chat_messages
+
+        notice_iter = iter(notice_results)
+        last_notice = {"recall_notice_count": 0, "has_recall_notice": False}
+
+        def _js(target, args=None):
+            nonlocal last_notice
+            if target == chat_messages._CHECK_RECALL_NOTICE_JS:
+                try:
+                    last_notice = next(notice_iter)
+                except StopIteration:
+                    pass
+                return last_notice
+            if target == chat_messages._FIND_RECALL_CONFIRM_JS:
+                return confirm_pt
+            if target == chat_messages._PROBE_CONTEXT_MENU_STATE_JS:
+                return {"open": False, "neutral_pt": None}
+            return None
+
+        cdp = _FakeCDP(eval_side_effects=[_js] * 60)
+        orig_call = cdp.call
+
+        def _call(method, params=None, **kwargs):
+            if emit_events_on_click and method == "Input.dispatchMouseEvent" and (params or {}).get("type") == "mouseReleased":
+                cdp.events.extend(emit_events_on_click)
+            if method == "Network.getResponseBody":
+                rid = (params or {}).get("requestId")
+                if hasattr(cdp, "mock_bodies") and rid in cdp.mock_bodies:
+                    return cdp.mock_bodies[rid]
+            return orig_call(method, params, **kwargs)
+
+        cdp.call = _call
+        return cdp
+
+    def test_check_recall_notice_js_counts_delta_and_ignores_sidebar_preview(self):
+        """Node VM verification of _CHECK_RECALL_NOTICE_JS counting historical vs incremented notices."""
+        if NODE_BIN is None:
+            self.skipTest("node binary not available on host")
+        from douyin_bot.features.chat import messages as chat_messages
+
+        js_src = chat_messages._CHECK_RECALL_NOTICE_JS
+        harness = f"""
+const vm = require('vm');
+const fnSrc = {json.dumps(js_src)};
+
+function runCase(cfg) {{
+  const msgList = {{
+    innerText: cfg.listText || '',
+    textContent: cfg.listText || '',
+    style: {{ overflowY: 'auto', flexDirection: 'column-reverse' }},
+    parentElement: null,
+    querySelectorAll: (s) => (s === '[data-e2e="msg-item-content"]' ? cfg.anchors : [])
+  }};
+  for (const a of cfg.anchors) a.parentElement = msgList;
+
+  const bodyNodes = cfg.bodyNodes || [];
+  const docBody = {{
+    innerText: cfg.bodyText || cfg.listText || '',
+    textContent: cfg.bodyText || cfg.listText || '',
+    querySelectorAll: () => bodyNodes
+  }};
+  msgList.parentElement = docBody;
+
+  const sandbox = {{
+    getComputedStyle: (el) => (el && el.style) || {{}},
+    document: {{
+      body: docBody,
+      querySelector: (s) => (cfg.fallbackList ? msgList : null),
+      querySelectorAll: (s) => (s === '[data-e2e="msg-item-content"]' ? cfg.anchors : [])
+    }}
+  }};
+  const fn = vm.runInNewContext(fnSrc, sandbox);
+  return fn();
+}}
+
+const a1 = {{}};
+const c0 = runCase({{ anchors: [a1], listText: '你好\\n测试消息' }});
+const c1 = runCase({{ anchors: [a1], listText: '你撤回了一条消息\\n测试消息' }});
+const c2 = runCase({{ anchors: [a1], listText: '你撤回了一条消息\\n你撤回了一条消息\\n另一条' }});
+
+// Fallback to document.body when 0 anchors exist: sidebar preview must NOT inflate count!
+const sidebarPreview = {{
+  innerText: '你撤回了一条消息',
+  closest: (s) => (s.includes('conversation-item') ? {{}} : null),
+  contains: (o) => o === sidebarPreview
+}};
+const realNotice = {{
+  innerText: '你撤回了一条消息',
+  closest: () => null,
+  contains: (o) => o === realNotice
+}};
+const cBody = runCase({{
+  anchors: [],
+  fallbackList: false,
+  bodyText: '你撤回了一条消息\\n你撤回了一条消息',
+  bodyNodes: [sidebarPreview, realNotice]
+}});
+
+console.log(JSON.stringify({{ c0, c1, c2, cBody }}));
+"""
+        proc = subprocess.run([NODE_BIN, "-e", harness], capture_output=True, text=True, timeout=15, check=False)
+        self.assertEqual(proc.returncode, 0, f"Node notice harness failed:\n{proc.stderr}")
+        res = json.loads(proc.stdout.strip())
+        self.assertEqual(res["c0"], {"recall_notice_count": 0, "has_recall_notice": False})
+        self.assertEqual(res["c1"], {"recall_notice_count": 1, "has_recall_notice": True})
+        self.assertEqual(res["c2"], {"recall_notice_count": 2, "has_recall_notice": True})
+        self.assertEqual(res["cBody"], {"recall_notice_count": 1, "has_recall_notice": True})
+
+    def test_historical_recall_notice_with_target_still_present_returns_unknown_exit_6(self):
+        """
+        Scenario 1: Chat ALREADY has a historical '撤回了一条消息' notice; recall click fails and target
+        remains present -> MUST NOT false-positive! Must return ok=False, recalled=False,
+        ledger_status=UNKNOWN_NEED_AUDIT (with cid=target_mid), exit 6.
+        Also verifies an unrelated +1 notice in group chat cannot override still_there=True.
+        """
+        with tempfile.TemporaryDirectory() as td:
+            db_path, env_path = self._init_live_env(Path(td))
+            msgs_present = {
+                "ok": True,
+                "chat": "示例好友",
+                "messages": [
+                    {"box_idx": 1, "msg_id": "7000000000000000309", "sender": "示例好友", "is_from_me": False, "text": "早安"},
+                    {"box_idx": 0, "msg_id": "7000000000000000310", "sender": "我", "is_from_me": True, "text": "待撤回消息"},
+                ],
+            }
+
+            # Subcase A: Historical notice count stays 1 -> 1 while target stays present
+            cdp1 = self._make_recall_cdp(
+                notice_results=[
+                    {"recall_notice_count": 1, "has_recall_notice": True},
+                    {"recall_notice_count": 1, "has_recall_notice": True},
+                    {"recall_notice_count": 1, "has_recall_notice": True},
+                ]
+            )
+            fake_t = [100.0]
+
+            def _tick():
+                fake_t[0] += 1.6
+                return fake_t[0]
+
+            with mock.patch("douyin_bot.features.chat.messages.collect_chat_messages", return_value=msgs_present), \
+                 mock.patch("douyin_bot.features.chat.messages.open_message_context_menu", return_value=self._fake_menu()), \
+                 mock.patch("douyin_bot.features.chat.messages.time.sleep", return_value=None), \
+                 mock.patch("douyin_bot.features.chat.messages.time.time", side_effect=_tick), \
+                 mock.patch("douyin_bot.runtime.interact.clear_element_tag"), \
+                 mock.patch("douyin_bot.runtime.safety.capture_visible_toast", return_value=""), \
+                 mock.patch("douyin_bot.runtime.guards.evaluate_write_safety_guards", return_value={"ok": True, "blocked_by": []}), \
+                 mock.patch("douyin_bot.runtime.guards.record_write_fuse_event"), \
+                 mock.patch("douyin_bot.runtime.diag.capture_failure_diag", return_value={}):
+                out1, code1 = dchat.run_chat_recall(
+                    "示例好友",
+                    target_query="last_me",
+                    send=True,
+                    task_id="t_rc_hist_1",
+                    db_path=db_path,
+                    send_env_file=env_path,
+                    connect_chat_fn=lambda **_kw: (cdp1, {"created": False}),
+                    health_check_fn=lambda _c: self._fake_health(),
+                    ensure_open_fn=lambda _c, _name: {"ok": True, "already_open": True},
+                )
+            self.assertEqual(code1, EXIT_UNKNOWN_AUDIT)
+            self.assertFalse(out1["ok"])
+            self.assertFalse(out1["recalled"])
+            self.assertFalse(out1["verified"])
+            self.assertTrue(out1["dispatched"])
+            self.assertFalse(out1["rejected"])
+            self.assertEqual(out1["recall_notice_count_before"], 1)
+            self.assertEqual(out1["recall_notice_count_after"], 1)
+            self.assertEqual(out1["target_mid"], "7000000000000000310")
+            self.assertEqual(out1["ledger_status"], runtime_ledger.STATUS_UNKNOWN_NEED_AUDIT)
+            row = runtime_ledger.get_action("t_rc_hist_1", "示例好友:last_me", "chat_recall", db_path=db_path)
+            self.assertIsNotNone(row)
+            self.assertEqual(row["status"], runtime_ledger.STATUS_UNKNOWN_NEED_AUDIT)
+            self.assertEqual(row["cid"], "7000000000000000310")
+
+            # Subcase B: Even if notice count increments 1 -> 2 (another group member recalled), target STILL present -> NEVER pass!
+            cdp2 = self._make_recall_cdp(
+                notice_results=[
+                    {"recall_notice_count": 1, "has_recall_notice": True},
+                    {"recall_notice_count": 2, "has_recall_notice": True},
+                    {"recall_notice_count": 2, "has_recall_notice": True},
+                ]
+            )
+            fake_t2 = [200.0]
+
+            def _tick2():
+                fake_t2[0] += 1.6
+                return fake_t2[0]
+
+            with mock.patch("douyin_bot.features.chat.messages.collect_chat_messages", return_value=msgs_present), \
+                 mock.patch("douyin_bot.features.chat.messages.open_message_context_menu", return_value=self._fake_menu()), \
+                 mock.patch("douyin_bot.features.chat.messages.time.sleep", return_value=None), \
+                 mock.patch("douyin_bot.features.chat.messages.time.time", side_effect=_tick2), \
+                 mock.patch("douyin_bot.runtime.interact.clear_element_tag"), \
+                 mock.patch("douyin_bot.runtime.safety.capture_visible_toast", return_value=""):
+                res2 = dchat.recall_message_in_open_chat(cdp2, "示例好友", target_query="last_me", dry_run=False)
+            self.assertFalse(res2["ok"])
+            self.assertFalse(res2["recalled"])
+            self.assertTrue(res2["target_still_present"])
+
+    def test_transient_collect_messages_failure_never_misjudged_as_disappeared_exit_6(self):
+        """
+        Scenario 2: collect_chat_messages returns {"ok": False} during post-click polling ->
+        MUST NOT treat empty/unreadable response as still_there=False! Returns ok=False, recalled=False, exit 6.
+        """
+        with tempfile.TemporaryDirectory() as td:
+            db_path, env_path = self._init_live_env(Path(td))
+            before_ok = {
+                "ok": True,
+                "chat": "示例好友",
+                "messages": [
+                    {"box_idx": 0, "msg_id": "7000000000000000311", "sender": "我", "is_from_me": True, "text": "读取抖动消息"},
+                ],
+            }
+            poll_seq = iter([
+                before_ok,
+                {"ok": False, "error": "message_list_not_found"},
+                {"ok": False, "error": "message_list_not_found"},
+                {"ok": False, "error": "message_list_not_found"},
+            ])
+            cdp = self._make_recall_cdp(
+                notice_results=[
+                    {"recall_notice_count": 0, "has_recall_notice": False},
+                    {"recall_notice_count": 1, "has_recall_notice": True},
+                    {"recall_notice_count": 1, "has_recall_notice": True},
+                ]
+            )
+            fake_t = [300.0]
+
+            def _tick():
+                fake_t[0] += 1.6
+                return fake_t[0]
+
+            with mock.patch("douyin_bot.features.chat.messages.collect_chat_messages", side_effect=lambda *_a, **_kw: next(poll_seq, {"ok": False, "error": "message_list_not_found"})), \
+                 mock.patch("douyin_bot.features.chat.messages.open_message_context_menu", return_value=self._fake_menu()), \
+                 mock.patch("douyin_bot.features.chat.messages.time.sleep", return_value=None), \
+                 mock.patch("douyin_bot.features.chat.messages.time.time", side_effect=_tick), \
+                 mock.patch("douyin_bot.runtime.interact.clear_element_tag"), \
+                 mock.patch("douyin_bot.runtime.safety.capture_visible_toast", return_value=""), \
+                 mock.patch("douyin_bot.runtime.guards.evaluate_write_safety_guards", return_value={"ok": True, "blocked_by": []}), \
+                 mock.patch("douyin_bot.runtime.guards.record_write_fuse_event"), \
+                 mock.patch("douyin_bot.runtime.diag.capture_failure_diag", return_value={}):
+                out, code = dchat.run_chat_recall(
+                    "示例好友",
+                    target_query="last_me",
+                    send=True,
+                    task_id="t_rc_unreadable",
+                    db_path=db_path,
+                    send_env_file=env_path,
+                    connect_chat_fn=lambda **_kw: (cdp, {"created": False}),
+                    health_check_fn=lambda _c: self._fake_health(),
+                    ensure_open_fn=lambda _c, _name: {"ok": True, "already_open": True},
+                )
+            self.assertEqual(code, EXIT_UNKNOWN_AUDIT)
+            self.assertFalse(out["ok"])
+            self.assertFalse(out["recalled"])
+            self.assertFalse(out["verified"])
+            self.assertTrue(out["dispatched"])
+            self.assertEqual(out["error"], "recall_verify_messages_unreadable")
+            self.assertEqual(out["ledger_status"], runtime_ledger.STATUS_UNKNOWN_NEED_AUDIT)
+
+    def test_genuine_target_disappearance_and_in_place_is_recalled_confirm_exit_0(self):
+        """
+        Scenario 3:
+          - 3a: Target disappears from after_msgs (ok=True) AND recall notice count increments (+1) -> CONFIRMED exit 0.
+          - 3b: Target stays in after_msgs with is_recalled=True -> CONFIRMED exit 0.
+          - 3c: Target without msg_id with duplicate text ('好的' x2 -> x1) -> ok=True, recalled=True.
+        """
+        with tempfile.TemporaryDirectory() as td:
+            db_path, env_path = self._init_live_env(Path(td))
+
+            # 3a: Disappears + notice increments 1 -> 2
+            before_3a = {
+                "ok": True,
+                "chat": "示例好友",
+                "messages": [
+                    {"box_idx": 1, "msg_id": "7000000000000000311", "sender": "示例好友", "is_from_me": False, "text": "在吗"},
+                    {"box_idx": 0, "msg_id": "7000000000000000312", "sender": "我", "is_from_me": True, "text": "发错啦"},
+                ],
+            }
+            after_3a = {
+                "ok": True,
+                "chat": "示例好友",
+                "messages": [
+                    {"box_idx": 0, "msg_id": "7000000000000000311", "sender": "示例好友", "is_from_me": False, "text": "在吗"},
+                ],
+            }
+            seq_3a = iter([before_3a, after_3a])
+            cdp_3a = self._make_recall_cdp(
+                notice_results=[
+                    {"recall_notice_count": 1, "has_recall_notice": True},
+                    {"recall_notice_count": 2, "has_recall_notice": True},
+                ]
+            )
+            with mock.patch("douyin_bot.features.chat.messages.collect_chat_messages", side_effect=lambda *_a, **_kw: next(seq_3a)), \
+                 mock.patch("douyin_bot.features.chat.messages.open_message_context_menu", return_value=self._fake_menu()), \
+                 mock.patch("douyin_bot.features.chat.messages.time.sleep", return_value=None), \
+                 mock.patch("douyin_bot.runtime.interact.clear_element_tag"), \
+                 mock.patch("douyin_bot.runtime.safety.capture_visible_toast", return_value=""), \
+                 mock.patch("douyin_bot.runtime.guards.evaluate_write_safety_guards", return_value={"ok": True, "blocked_by": []}), \
+                 mock.patch("douyin_bot.runtime.guards.record_write_fuse_event"):
+                out_3a, code_3a = dchat.run_chat_recall(
+                    "示例好友",
+                    target_query="last_me",
+                    send=True,
+                    task_id="t_rc_ok_3a",
+                    db_path=db_path,
+                    send_env_file=env_path,
+                    connect_chat_fn=lambda **_kw: (cdp_3a, {"created": False}),
+                    health_check_fn=lambda _c: self._fake_health(),
+                    ensure_open_fn=lambda _c, _name: {"ok": True, "already_open": True},
+                )
+            self.assertEqual(code_3a, EXIT_OK)
+            self.assertTrue(out_3a["ok"])
+            self.assertTrue(out_3a["recalled"])
+            self.assertTrue(out_3a["verified"])
+            self.assertTrue(out_3a["recall_notice_incremented"])
+            self.assertEqual(out_3a["recall_notice_count_before"], 1)
+            self.assertEqual(out_3a["recall_notice_count_after"], 2)
+            self.assertEqual(out_3a["ledger_status"], runtime_ledger.STATUS_CONFIRMED)
+            self.assertEqual(out_3a["cid"], "7000000000000000312")
+
+            # 3b: Same target_mid stays in list with is_recalled=True (Fiber in-place flip)
+            before_3b = {
+                "ok": True,
+                "chat": "示例好友",
+                "messages": [
+                    {"box_idx": 0, "msg_id": "7000000000000000313", "sender": "我", "is_from_me": True, "text": "原地撤回"},
+                ],
+            }
+            after_3b = {
+                "ok": True,
+                "chat": "示例好友",
+                "messages": [
+                    {"box_idx": 0, "msg_id": "7000000000000000313", "sender": "我", "is_from_me": True, "text": "原地撤回", "is_recalled": True},
+                ],
+            }
+            seq_3b = iter([before_3b, after_3b])
+            cdp_3b = self._make_recall_cdp(
+                notice_results=[
+                    {"recall_notice_count": 0, "has_recall_notice": False},
+                    {"recall_notice_count": 1, "has_recall_notice": True},
+                ]
+            )
+            with mock.patch("douyin_bot.features.chat.messages.collect_chat_messages", side_effect=lambda *_a, **_kw: next(seq_3b)), \
+                 mock.patch("douyin_bot.features.chat.messages.open_message_context_menu", return_value=self._fake_menu()), \
+                 mock.patch("douyin_bot.features.chat.messages.time.sleep", return_value=None), \
+                 mock.patch("douyin_bot.runtime.interact.clear_element_tag"), \
+                 mock.patch("douyin_bot.runtime.safety.capture_visible_toast", return_value=""):
+                res_3b = dchat.recall_message_in_open_chat(cdp_3b, "示例好友", target_query="last_me", dry_run=False)
+            self.assertTrue(res_3b["ok"] and res_3b["recalled"] and res_3b["verified"])
+
+            # 3c: No msg_id, duplicated self text ('好的' x2 -> x1) detects count decrease accurately
+            before_3c = {
+                "ok": True,
+                "chat": "示例好友",
+                "messages": [
+                    {"box_idx": 1, "msg_id": "", "sender": "我", "is_from_me": True, "text": "好的"},
+                    {"box_idx": 0, "msg_id": "", "sender": "我", "is_from_me": True, "text": "好的"},
+                ],
+            }
+            after_3c = {
+                "ok": True,
+                "chat": "示例好友",
+                "messages": [
+                    {"box_idx": 0, "msg_id": "", "sender": "我", "is_from_me": True, "text": "好的"},
+                ],
+            }
+            seq_3c = iter([before_3c, after_3c])
+            cdp_3c = self._make_recall_cdp(
+                notice_results=[
+                    {"recall_notice_count": 0, "has_recall_notice": False},
+                    {"recall_notice_count": 1, "has_recall_notice": True},
+                ]
+            )
+            with mock.patch("douyin_bot.features.chat.messages.collect_chat_messages", side_effect=lambda *_a, **_kw: next(seq_3c)), \
+                 mock.patch("douyin_bot.features.chat.messages.open_message_context_menu", return_value=self._fake_menu()), \
+                 mock.patch("douyin_bot.features.chat.messages.time.sleep", return_value=None), \
+                 mock.patch("douyin_bot.runtime.interact.clear_element_tag"), \
+                 mock.patch("douyin_bot.runtime.safety.capture_visible_toast", return_value=""):
+                res_3c = dchat.recall_message_in_open_chat(cdp_3c, "示例好友", target_query="last_me", dry_run=False)
+            self.assertTrue(res_3c["ok"] and res_3c["recalled"] and res_3c["verified"])
+
+            # 3d: resolve_chat_messages propagates is_recalled=True from chat_probe.js items
+            resolved_rc = dchat.resolve_chat_messages(
+                [{"box_idx": 0, "msg_id": "7000000000000000319", "sender_dom": "", "is_from_me": True, "is_recalled": True, "kind": "text", "text": "已撤回"}],
+                chat_name="示例好友",
+                is_group=False,
+                limit=5,
+            )
+            self.assertTrue(resolved_rc["messages"][0].get("is_recalled"))
+
+    def test_explicit_reject_toast_and_http_4xx_mark_failed_definite_exit_4(self):
+        """
+        Scenario 4:
+          - 4a: Visible reject Toast ('超过2分钟无法撤回') -> FAILED_DEFINITE, exit 4, recalled=False, rejected=True.
+          - 4b: Recall XHR HTTP 403 / non-zero status_code -> FAILED_DEFINITE, exit 4, recalled=False, rejected=True.
+        """
+        with tempfile.TemporaryDirectory() as td:
+            db_path, env_path = self._init_live_env(Path(td))
+            msgs = {
+                "ok": True,
+                "chat": "示例好友",
+                "messages": [
+                    {"box_idx": 0, "msg_id": "7000000000000000314", "sender": "我", "is_from_me": True, "text": "超时消息"},
+                ],
+            }
+
+            # 4a: Explicit reject Toast
+            cdp_toast = self._make_recall_cdp(
+                notice_results=[
+                    {"recall_notice_count": 0, "has_recall_notice": False},
+                    {"recall_notice_count": 0, "has_recall_notice": False},
+                ]
+            )
+            with mock.patch("douyin_bot.features.chat.messages.collect_chat_messages", return_value=msgs), \
+                 mock.patch("douyin_bot.features.chat.messages.open_message_context_menu", return_value=self._fake_menu()), \
+                 mock.patch("douyin_bot.features.chat.messages.time.sleep", return_value=None), \
+                 mock.patch("douyin_bot.runtime.interact.clear_element_tag"), \
+                 mock.patch("douyin_bot.runtime.safety.capture_visible_toast", return_value="超过2分钟无法撤回"), \
+                 mock.patch("douyin_bot.runtime.guards.evaluate_write_safety_guards", return_value={"ok": True, "blocked_by": []}), \
+                 mock.patch("douyin_bot.runtime.guards.record_write_fuse_event"), \
+                 mock.patch("douyin_bot.runtime.diag.capture_failure_diag", return_value={}):
+                out_t, code_t = dchat.run_chat_recall(
+                    "示例好友",
+                    target_query="last_me",
+                    send=True,
+                    task_id="t_rc_rej_toast",
+                    db_path=db_path,
+                    send_env_file=env_path,
+                    connect_chat_fn=lambda **_kw: (cdp_toast, {"created": False}),
+                    health_check_fn=lambda _c: self._fake_health(),
+                    ensure_open_fn=lambda _c, _name: {"ok": True, "already_open": True},
+                )
+            self.assertEqual(code_t, EXIT_FAILED_DEFINITE)
+            self.assertFalse(out_t["ok"])
+            self.assertFalse(out_t["recalled"])
+            self.assertTrue(out_t["rejected"])
+            self.assertEqual(out_t["ledger_status"], runtime_ledger.STATUS_FAILED_DEFINITE)
+            self.assertIn("超过2分钟无法撤回", out_t["toast_text"])
+
+            # 4b: Explicit JSON non-zero status_code XHR rejection
+            xhr_events = [
+                {"method": "Network.requestWillBeSent", "params": {"requestId": "req_rc_1", "request": {"method": "POST", "url": "https://imapi.douyin.com/v1/message/recall"}}},
+                {"method": "Network.responseReceived", "params": {"requestId": "req_rc_1", "response": {"status": 200, "url": "https://imapi.douyin.com/v1/message/recall", "headers": {"content-type": "application/json"}}}},
+                {"method": "Network.loadingFinished", "params": {"requestId": "req_rc_1"}},
+            ]
+            cdp_xhr = self._make_recall_cdp(
+                notice_results=[
+                    {"recall_notice_count": 0, "has_recall_notice": False},
+                    {"recall_notice_count": 0, "has_recall_notice": False},
+                ],
+                emit_events_on_click=xhr_events,
+            )
+            cdp_xhr.mock_bodies = {
+                "req_rc_1": {"body": json.dumps({"status_code": 7001, "status_msg": "无法撤回"}), "base64Encoded": False}
+            }
+            with mock.patch("douyin_bot.features.chat.messages.collect_chat_messages", return_value=msgs), \
+                 mock.patch("douyin_bot.features.chat.messages.open_message_context_menu", return_value=self._fake_menu()), \
+                 mock.patch("douyin_bot.features.chat.messages.time.sleep", return_value=None), \
+                 mock.patch("douyin_bot.runtime.interact.clear_element_tag"), \
+                 mock.patch("douyin_bot.runtime.safety.capture_visible_toast", return_value=""), \
+                 mock.patch("douyin_bot.runtime.guards.evaluate_write_safety_guards", return_value={"ok": True, "blocked_by": []}), \
+                 mock.patch("douyin_bot.runtime.guards.record_write_fuse_event"), \
+                 mock.patch("douyin_bot.runtime.diag.capture_failure_diag", return_value={}):
+                out_x, code_x = dchat.run_chat_recall(
+                    "示例好友",
+                    target_query="last_me",
+                    send=True,
+                    task_id="t_rc_rej_xhr",
+                    db_path=db_path,
+                    send_env_file=env_path,
+                    connect_chat_fn=lambda **_kw: (cdp_xhr, {"created": False}),
+                    health_check_fn=lambda _c: self._fake_health(),
+                    ensure_open_fn=lambda _c, _name: {"ok": True, "already_open": True},
+                )
+            self.assertEqual(code_x, EXIT_FAILED_DEFINITE)
+            self.assertFalse(out_x["ok"])
+            self.assertFalse(out_x["recalled"])
+            self.assertTrue(out_x["rejected"])
+            self.assertEqual(out_x["ledger_status"], runtime_ledger.STATUS_FAILED_DEFINITE)
+            self.assertIn("recall_rejected_code_7001", out_x["error"])
+
+            # 4c: Explicit HTTP 403 XHR rejection -> FAILED_DEFINITE exit 4
+            xhr_403 = [
+                {"method": "Network.requestWillBeSent", "params": {"requestId": "req_rc_403", "request": {"method": "POST", "url": "https://imapi.douyin.com/v1/message/recall"}}},
+                {"method": "Network.responseReceived", "params": {"requestId": "req_rc_403", "response": {"status": 403, "url": "https://imapi.douyin.com/v1/message/recall"}}},
+                {"method": "Network.loadingFinished", "params": {"requestId": "req_rc_403"}},
+            ]
+            cdp_403 = self._make_recall_cdp(
+                notice_results=[
+                    {"recall_notice_count": 0, "has_recall_notice": False},
+                    {"recall_notice_count": 0, "has_recall_notice": False},
+                ],
+                emit_events_on_click=xhr_403,
+            )
+            with mock.patch("douyin_bot.features.chat.messages.collect_chat_messages", return_value=msgs), \
+                 mock.patch("douyin_bot.features.chat.messages.open_message_context_menu", return_value=self._fake_menu()), \
+                 mock.patch("douyin_bot.features.chat.messages.time.sleep", return_value=None), \
+                 mock.patch("douyin_bot.runtime.interact.clear_element_tag"), \
+                 mock.patch("douyin_bot.runtime.safety.capture_visible_toast", return_value=""), \
+                 mock.patch("douyin_bot.runtime.guards.evaluate_write_safety_guards", return_value={"ok": True, "blocked_by": []}), \
+                 mock.patch("douyin_bot.runtime.guards.record_write_fuse_event"), \
+                 mock.patch("douyin_bot.runtime.diag.capture_failure_diag", return_value={}):
+                out_403, code_403 = dchat.run_chat_recall(
+                    "示例好友",
+                    target_query="last_me",
+                    send=True,
+                    task_id="t_rc_rej_403",
+                    db_path=db_path,
+                    send_env_file=env_path,
+                    connect_chat_fn=lambda **_kw: (cdp_403, {"created": False}),
+                    health_check_fn=lambda _c: self._fake_health(),
+                    ensure_open_fn=lambda _c, _name: {"ok": True, "already_open": True},
+                )
+            self.assertEqual(code_403, EXIT_FAILED_DEFINITE)
+            self.assertFalse(out_403["ok"])
+            self.assertFalse(out_403["recalled"])
+            self.assertTrue(out_403["rejected"])
+            self.assertEqual(out_403["ledger_status"], runtime_ledger.STATUS_FAILED_DEFINITE)
+            self.assertIn("recall_rejected_http_403", out_403["error"])
+
+    def test_cli_chat_recall_forwards_task_id_prevents_misrecall_and_conservative_audit(self):
+        """
+        Scenario 5:
+          - CLI `chat-recall` parses & forwards --task-id, --audit-retry, --max-attempts.
+          - Re-running with same --task-id skips idempotently on CONFIRMED (zero CDP) and blocks on
+            UNKNOWN_NEED_AUDIT (exit 6, zero CDP) so `--target last_me` NEVER recalls the previous normal message.
+          - Conservative `_audit_remote` refuses blind release without explicit msg_id / cid, confirms
+            disappeared/recalled targets, and pins retry to recorded cid when still present.
+        """
+        parser = self.ctl.build_parser()
+        args = parser.parse_args([
+            "chat-recall", "示例好友",
+            "--target", "last_me",
+            "--task-id", "t_cli_rc_1",
+            "--audit-retry",
+            "--max-attempts", "3",
+            "--send",
+        ])
+        self.assertEqual(args.task_id, "t_cli_rc_1")
+        self.assertTrue(args.audit_retry)
+        self.assertEqual(args.max_attempts, 3)
+        self.assertTrue(args.send)
+
+        with tempfile.TemporaryDirectory() as td:
+            db_path, env_path = self._init_live_env(Path(td))
+            connect_spy = mock.MagicMock(side_effect=AssertionError("must not open CDP on precheck skip/block"))
+
+            # 1) Forwarding check via cmd_chat_recall
+            run_spy = mock.MagicMock(return_value=({"ok": True, "recalled": True, "task_id": "t_cli_rc_1"}, EXIT_OK))
+            buf_fwd = io.StringIO()
+            with mock.patch("douyin_bot.features.chat.actions.run_chat_recall", run_spy), \
+                 mock.patch.object(self.ctl, "STATE_DB", db_path), \
+                 mock.patch.object(self.ctl, "SEND_ENV_FILE", env_path), \
+                 mock.patch("sys.stdout", buf_fwd):
+                with self.assertRaises(SystemExit) as cm_fwd:
+                    self.ctl.cmd_chat_recall(args)
+            self.assertEqual(cm_fwd.exception.code, EXIT_OK)
+            _, kw = run_spy.call_args
+            self.assertEqual(kw["task_id"], "t_cli_rc_1")
+            self.assertTrue(kw["audit_retry"])
+            self.assertEqual(kw["max_attempts"], 3)
+
+            # 2) Pre-existing CONFIRMED row -> CLI skips idempotently with exit 0 & ZERO CDP!
+            runtime_ledger.claim("t_cli_done", "示例好友:last_me", "chat_recall", db_path=db_path)
+            runtime_ledger.mark("t_cli_done", "示例好友:last_me", "chat_recall", runtime_ledger.STATUS_CONFIRMED, cid="7000000000000000315", db_path=db_path)
+            buf_done = io.StringIO()
+            with mock.patch.object(self.ctl, "STATE_DB", db_path), \
+                 mock.patch.object(self.ctl, "SEND_ENV_FILE", env_path), \
+                 mock.patch.object(self.ctl, "connect_chat_hydrated", connect_spy), \
+                 mock.patch("sys.stdout", buf_done):
+                with self.assertRaises(SystemExit) as cm_done:
+                    self.ctl.cmd_chat_recall(parser.parse_args(["chat-recall", "示例好友", "--target", "last_me", "--task-id", "t_cli_done", "--send"]))
+            self.assertEqual(cm_done.exception.code, EXIT_OK)
+            out_done = json.loads(buf_done.getvalue())
+            self.assertTrue(out_done["ok"] and out_done["skipped"])
+            self.assertEqual(out_done["ledger_status"], runtime_ledger.STATUS_CONFIRMED)
+            connect_spy.assert_not_called()
+
+            # 3) Pre-existing UNKNOWN_NEED_AUDIT row without --audit-retry -> CLI blocks exit 6 & ZERO CDP!
+            runtime_ledger.claim("t_cli_unk", "示例好友:last_me", "chat_recall", db_path=db_path)
+            runtime_ledger.mark("t_cli_unk", "示例好友:last_me", "chat_recall", runtime_ledger.STATUS_UNKNOWN_NEED_AUDIT, detail="prior_timeout", db_path=db_path)
+            buf_unk = io.StringIO()
+            with mock.patch.object(self.ctl, "STATE_DB", db_path), \
+                 mock.patch.object(self.ctl, "SEND_ENV_FILE", env_path), \
+                 mock.patch.object(self.ctl, "connect_chat_hydrated", connect_spy), \
+                 mock.patch("sys.stdout", buf_unk):
+                with self.assertRaises(SystemExit) as cm_unk:
+                    self.ctl.cmd_chat_recall(parser.parse_args(["chat-recall", "示例好友", "--target", "last_me", "--task-id", "t_cli_unk", "--send"]))
+            self.assertEqual(cm_unk.exception.code, EXIT_UNKNOWN_AUDIT)
+            out_unk = json.loads(buf_unk.getvalue())
+            self.assertFalse(out_unk["ok"])
+            self.assertFalse(out_unk["recalled"])
+            self.assertEqual(out_unk["ledger_status"], runtime_ledger.STATUS_UNKNOWN_NEED_AUDIT)
+            connect_spy.assert_not_called()
+
+            # 4) Conservative _audit_remote: --target last_me WITHOUT recorded cid + --audit-retry MUST REFUSE (exit 6)!
+            cdp_no_cid = _FakeCDP()
+            recall_spy = mock.MagicMock(side_effect=AssertionError("must never blind-recall without explicit msg_id"))
+            with mock.patch("douyin_bot.features.chat.actions.recall_message_in_open_chat", recall_spy), \
+                 mock.patch("douyin_bot.runtime.guards.evaluate_write_safety_guards", return_value={"ok": True, "blocked_by": []}):
+                out_nc, code_nc = dchat.run_chat_recall(
+                    "示例好友",
+                    target_query="last_me",
+                    send=True,
+                    task_id="t_cli_unk",
+                    audit_retry=True,
+                    db_path=db_path,
+                    send_env_file=env_path,
+                    connect_chat_fn=lambda **_kw: (cdp_no_cid, {"created": False}),
+                    health_check_fn=lambda _c: self._fake_health(),
+                    ensure_open_fn=lambda _c, _name: {"ok": True, "already_open": True},
+                )
+            self.assertEqual(code_nc, EXIT_UNKNOWN_AUDIT)
+            self.assertFalse(out_nc["ok"])
+            self.assertEqual(out_nc["error"], "audit_inconclusive_missing_explicit_msg_id")
+            recall_spy.assert_not_called()
+
+            # 5) Conservative _audit_remote: recorded cid present in chat -> pins retry to THAT cid (never newer msg!)
+            runtime_ledger.claim("t_audit_pin", "示例好友:last_me", "chat_recall", db_path=db_path)
+            runtime_ledger.mark("t_audit_pin", "示例好友:last_me", "chat_recall", runtime_ledger.STATUS_UNKNOWN_NEED_AUDIT, cid="7000000000000000320", db_path=db_path)
+            audit_msgs_present = {
+                "ok": True,
+                "chat": "示例好友",
+                "messages": [
+                    {"box_idx": 1, "msg_id": "7000000000000000320", "sender": "我", "is_from_me": True, "text": "旧目标消息"},
+                    {"box_idx": 0, "msg_id": "7000000000000000321", "sender": "我", "is_from_me": True, "text": "后来发的新消息"},
+                ],
+            }
+            seen_recall_targets = []
+
+            def _fake_recall(_cdp, chat_name, target_query="last_me", dry_run=True):
+                seen_recall_targets.append(target_query)
+                return {
+                    "ok": True, "dry_run": False, "dispatched": True, "recalled": True, "verified": True,
+                    "rejected": False, "target_mid": "7000000000000000320", "target_msg_id": "7000000000000000320",
+                }
+
+            with mock.patch("douyin_bot.features.chat.actions.collect_chat_messages", return_value=audit_msgs_present), \
+                 mock.patch("douyin_bot.features.chat.actions.recall_message_in_open_chat", side_effect=_fake_recall), \
+                 mock.patch("douyin_bot.runtime.guards.evaluate_write_safety_guards", return_value={"ok": True, "blocked_by": []}), \
+                 mock.patch("douyin_bot.runtime.guards.record_write_fuse_event"):
+                out_pin, code_pin = dchat.run_chat_recall(
+                    "示例好友",
+                    target_query="last_me",
+                    send=True,
+                    task_id="t_audit_pin",
+                    audit_retry=True,
+                    db_path=db_path,
+                    send_env_file=env_path,
+                    connect_chat_fn=lambda **_kw: (_FakeCDP(), {"created": False}),
+                    health_check_fn=lambda _c: self._fake_health(),
+                    ensure_open_fn=lambda _c, _name: {"ok": True, "already_open": True},
+                )
+            self.assertEqual(code_pin, EXIT_OK)
+            self.assertTrue(out_pin["ok"] and out_pin["recalled"])
+            self.assertEqual(seen_recall_targets, ["7000000000000000320"])  # Pinned to cid, NOT "last_me"!
+
+            # 6) Conservative _audit_remote: explicit msg_id already gone in small chat (<30 msgs) -> CONFIRMED exit 0
+            runtime_ledger.claim("t_audit_gone", "示例好友:7000000000000000322", "chat_recall", db_path=db_path)
+            runtime_ledger.mark("t_audit_gone", "示例好友:7000000000000000322", "chat_recall", runtime_ledger.STATUS_UNKNOWN_NEED_AUDIT, db_path=db_path)
+            audit_msgs_gone = {
+                "ok": True,
+                "chat": "示例好友",
+                "total_dom_boxes": 2,
+                "messages": [
+                    {"box_idx": 1, "msg_id": "7000000000000000321", "sender": "示例好友", "is_from_me": False, "text": "旧消息"},
+                    {"box_idx": 0, "msg_id": "7000000000000000323", "sender": "示例好友", "is_from_me": False, "text": "新消息"},
+                ],
+            }
+            with mock.patch("douyin_bot.features.chat.actions.collect_chat_messages", return_value=audit_msgs_gone), \
+                 mock.patch("douyin_bot.features.chat.actions.recall_message_in_open_chat", side_effect=AssertionError("must not click when already gone")), \
+                 mock.patch("douyin_bot.runtime.guards.evaluate_write_safety_guards", return_value={"ok": True, "blocked_by": []}):
+                out_g, code_g = dchat.run_chat_recall(
+                    "示例好友",
+                    target_query="7000000000000000322",
+                    send=True,
+                    task_id="t_audit_gone",
+                    audit_retry=True,
+                    db_path=db_path,
+                    send_env_file=env_path,
+                    connect_chat_fn=lambda **_kw: (_FakeCDP(), {"created": False}),
+                    health_check_fn=lambda _c: self._fake_health(),
+                    ensure_open_fn=lambda _c, _name: {"ok": True, "already_open": True},
+                )
+            self.assertEqual(code_g, EXIT_OK)
+            self.assertTrue(out_g["ok"] and out_g["skipped"])
+            self.assertEqual(out_g["ledger_status"], runtime_ledger.STATUS_CONFIRMED)
+
+            # 7) Conservative _audit_remote: explicit msg_id missing from full 30-msg window where ALL msgs are newer -> exit 6!
+            runtime_ledger.claim("t_audit_old", "示例好友:7000000000000000300", "chat_recall", db_path=db_path)
+            runtime_ledger.mark("t_audit_old", "示例好友:7000000000000000300", "chat_recall", runtime_ledger.STATUS_UNKNOWN_NEED_AUDIT, db_path=db_path)
+            newer_30 = {
+                "ok": True,
+                "chat": "示例好友",
+                "total_dom_boxes": 35,
+                "messages": [
+                    {"box_idx": 29 - i, "msg_id": str(7000000000000000400 + i), "sender": "示例好友", "is_from_me": False, "text": f"m{i}"}
+                    for i in range(30)
+                ],
+            }
+            with mock.patch("douyin_bot.features.chat.actions.collect_chat_messages", return_value=newer_30), \
+                 mock.patch("douyin_bot.features.chat.actions.recall_message_in_open_chat", side_effect=AssertionError("must not click on inconclusive window")), \
+                 mock.patch("douyin_bot.runtime.guards.evaluate_write_safety_guards", return_value={"ok": True, "blocked_by": []}):
+                out_old, code_old = dchat.run_chat_recall(
+                    "示例好友",
+                    target_query="7000000000000000300",
+                    send=True,
+                    task_id="t_audit_old",
+                    audit_retry=True,
+                    db_path=db_path,
+                    send_env_file=env_path,
+                    connect_chat_fn=lambda **_kw: (_FakeCDP(), {"created": False}),
+                    health_check_fn=lambda _c: self._fake_health(),
+                    ensure_open_fn=lambda _c, _name: {"ok": True, "already_open": True},
+                )
+            self.assertEqual(code_old, EXIT_UNKNOWN_AUDIT)
+            self.assertFalse(out_old["ok"])
+            self.assertEqual(out_old["error"], "audit_inconclusive_target_outside_window")
+
+            # 8) Conservative _audit_remote: target_mid marked is_recalled=True -> CONFIRMED exit 0
+            runtime_ledger.claim("t_audit_rec", "示例好友:7000000000000000325", "chat_recall", db_path=db_path)
+            runtime_ledger.mark("t_audit_rec", "示例好友:7000000000000000325", "chat_recall", runtime_ledger.STATUS_UNKNOWN_NEED_AUDIT, db_path=db_path)
+            audit_msgs_rec = {
+                "ok": True,
+                "chat": "示例好友",
+                "messages": [
+                    {"box_idx": 0, "msg_id": "7000000000000000325", "sender": "我", "is_from_me": True, "text": "已撤回", "is_recalled": True},
+                ],
+            }
+            with mock.patch("douyin_bot.features.chat.actions.collect_chat_messages", return_value=audit_msgs_rec), \
+                 mock.patch("douyin_bot.features.chat.actions.recall_message_in_open_chat", side_effect=AssertionError("must not click when is_recalled=True")), \
+                 mock.patch("douyin_bot.runtime.guards.evaluate_write_safety_guards", return_value={"ok": True, "blocked_by": []}):
+                out_rec, code_rec = dchat.run_chat_recall(
+                    "示例好友",
+                    target_query="7000000000000000325",
+                    send=True,
+                    task_id="t_audit_rec",
+                    audit_retry=True,
+                    db_path=db_path,
+                    send_env_file=env_path,
+                    connect_chat_fn=lambda **_kw: (_FakeCDP(), {"created": False}),
+                    health_check_fn=lambda _c: self._fake_health(),
+                    ensure_open_fn=lambda _c, _name: {"ok": True, "already_open": True},
+                )
+            self.assertEqual(code_rec, EXIT_OK)
+            self.assertTrue(out_rec["ok"] and out_rec["skipped"])
+            self.assertEqual(out_rec["ledger_status"], runtime_ledger.STATUS_CONFIRMED)
+
+            # 9) Conservative _audit_remote: collect_chat_messages fails -> fail closed exit 6
+            runtime_ledger.claim("t_audit_err", "示例好友:7000000000000000326", "chat_recall", db_path=db_path)
+            runtime_ledger.mark("t_audit_err", "示例好友:7000000000000000326", "chat_recall", runtime_ledger.STATUS_UNKNOWN_NEED_AUDIT, db_path=db_path)
+            with mock.patch("douyin_bot.features.chat.actions.collect_chat_messages", return_value={"ok": False, "error": "read_err"}), \
+                 mock.patch("douyin_bot.features.chat.actions.recall_message_in_open_chat", side_effect=AssertionError("must not click when audit read fails")), \
+                 mock.patch("douyin_bot.runtime.guards.evaluate_write_safety_guards", return_value={"ok": True, "blocked_by": []}):
+                out_ae, code_ae = dchat.run_chat_recall(
+                    "示例好友",
+                    target_query="7000000000000000326",
+                    send=True,
+                    task_id="t_audit_err",
+                    audit_retry=True,
+                    db_path=db_path,
+                    send_env_file=env_path,
+                    connect_chat_fn=lambda **_kw: (_FakeCDP(), {"created": False}),
+                    health_check_fn=lambda _c: self._fake_health(),
+                    ensure_open_fn=lambda _c, _name: {"ok": True, "already_open": True},
+                )
+            self.assertEqual(code_ae, EXIT_UNKNOWN_AUDIT)
+            self.assertFalse(out_ae["ok"])
+            self.assertEqual(out_ae["error"], "read_err")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -14,10 +14,12 @@ Key v2.1 invariants:
 """
 from __future__ import annotations
 
+import re
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
-from douyin_bot.runtime import config, diag, interact
+from douyin_bot.adapters.douyin import endpoints, errors
+from douyin_bot.runtime import config, diag, interact, safety
 from douyin_bot.runtime.network import CDPNetworkTap
 from .helpers import (
     MAX_SCROLL_UP_STEPS,
@@ -352,20 +354,170 @@ _FIND_RECALL_CONFIRM_JS = """(function() {
 
 _CHECK_RECALL_NOTICE_JS = """(function() {
   "use strict";
+  const NOTICE_RE = /撤回了一条消息/g;
   const anchors = Array.from(document.querySelectorAll('[data-e2e="msg-item-content"]'));
-  let root = document.body;
+  let root = null;
   if (anchors.length) {
     let cur = anchors[0].parentElement;
     for (let d = 0; d < 8 && cur && cur !== document.body; d++, cur = cur.parentElement) {
       const cs = getComputedStyle(cur);
       if (/(auto|scroll|overlay)/.test(String(cs.overflowY || "")) || String(cs.flexDirection || "").includes("column-reverse")) {
-        root = cur;
-        break;
+        if (typeof cur.querySelectorAll !== "function" || cur.querySelectorAll('[data-e2e="msg-item-content"]').length === anchors.length) {
+          root = cur;
+          break;
+        }
       }
     }
+    if (!root) root = anchors[0].parentElement;
   }
-  return Boolean(root && /撤回了一条消息/.test(root.innerText || ""));
+  if (!root) {
+    root = document.querySelector('.messageMessageListlist, [class*="MessageList"], [class*="messageList"]') || document.body;
+  }
+  if (!root) {
+    return { recall_notice_count: 0, has_recall_notice: false };
+  }
+  let count = 0;
+  const rawText = String(root.innerText || root.textContent || "");
+  if (root === document.body && typeof root.querySelectorAll === "function") {
+    const allEls = Array.from(root.querySelectorAll("div, span, p, li")).filter((el) => {
+      if (el.closest && el.closest('[data-e2e="conversation-item"]')) return false;
+      return /撤回了一条消息/.test(String(el.innerText || el.textContent || ""));
+    });
+    const minimal = allEls.filter((el) => !allEls.some((other) => other !== el && el.contains && el.contains(other)));
+    if (minimal.length > 0) {
+      count = minimal.length;
+    } else {
+      const matches = rawText.match(NOTICE_RE);
+      count = matches ? matches.length : 0;
+    }
+  } else {
+    const matches = rawText.match(NOTICE_RE);
+    count = matches ? matches.length : 0;
+  }
+  return {
+    recall_notice_count: count,
+    has_recall_notice: count > 0
+  };
 })"""
+
+_RECALL_REJECT_TOAST_RE = re.compile(
+    r"超过\s*\d+\s*分钟.*撤回|"
+    r"(?:已超时|超时).*(?:无法|不能|不可).*撤回|"
+    r"撤回失败|无法撤回|不能撤回|不可撤回|不支持撤回|暂不支持撤回|"
+    r"该消息.*(?:无法|不能)撤回|撤回超时",
+    re.IGNORECASE,
+)
+
+_IM_RECALL_URL_RE = re.compile(r"(?:recall|message/recall|/im/|im_api)", re.IGNORECASE)
+_IM_RECALL_EXCLUDE_RE = re.compile(
+    r"(?:spotlight/relation|web_shorten|qrcode/info|/im/v\d+/user/|/im/user/"
+    r"|/conversation/list|/message/list|/get_by_user|read_receipt|mark_read"
+    r"|\.(?:js|css|png|jpg|jpeg|webp|gif|svg|woff2?|ico)(?:\?|$))",
+    re.IGNORECASE,
+)
+
+
+def _probe_recall_notice(cdp: Any) -> Dict[str, Any]:
+    """Probe recall notice count and presence inside the open message list container."""
+    try:
+        res = call_js_fn(cdp, _CHECK_RECALL_NOTICE_JS)
+    except Exception:
+        res = None
+    if isinstance(res, dict):
+        raw_cnt = res.get("recall_notice_count")
+        try:
+            cnt = max(0, int(raw_cnt)) if raw_cnt is not None else (1 if res.get("has_recall_notice") else 0)
+        except (TypeError, ValueError):
+            cnt = 1 if res.get("has_recall_notice") else 0
+        has_notice = bool(res.get("has_recall_notice")) if "has_recall_notice" in res else (cnt > 0)
+        return {"ok": True, "recall_notice_count": cnt, "has_recall_notice": has_notice}
+    if isinstance(res, bool):
+        return {"ok": True, "recall_notice_count": 1 if res else 0, "has_recall_notice": res}
+    if isinstance(res, int):
+        cnt = max(0, res)
+        return {"ok": True, "recall_notice_count": cnt, "has_recall_notice": cnt > 0}
+    return {"ok": False, "recall_notice_count": 0, "has_recall_notice": False}
+
+
+def _is_msg_recalled(msg: Dict[str, Any], orig_target_text: str = "") -> bool:
+    """Return True iff a collected message entry is explicitly marked recalled or replaced by a recall notice."""
+    if not isinstance(msg, dict):
+        return False
+    if msg.get("is_recalled") is True:
+        return True
+    txt = str(msg.get("text") or "").strip()
+    if "撤回了一条消息" in txt and "撤回了一条消息" not in str(orig_target_text or ""):
+        return True
+    return False
+
+
+def _extract_recall_xhrs_from_tap(tap: CDPNetworkTap) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    """Summarize captured recall XHRs and detect explicit server-side rejection (4xx or non-zero status_code)."""
+    summary: List[Dict[str, Any]] = []
+    seen_rids = set()
+    failed_rids = getattr(tap, "failed_rids", None) or set()
+    rejected = False
+    reject_reason = ""
+    captcha_or_auth = False
+    rate_limited = False
+
+    for rec in tap.records.get("im_recall", ()):
+        rid = rec.get("request_id")
+        if rid:
+            seen_rids.add(rid)
+        if rid and rid in failed_rids:
+            continue
+        u = str(rec.get("url") or "")
+        short_url = u.split("?")[0][-70:]
+        http_status = int(rec.get("http_status") or 0)
+        payload = rec.get("payload") if isinstance(rec.get("payload"), dict) else None
+        is_binary = bool(rec.get("is_binary"))
+        parsed = endpoints.parse_im_send_response(http_status, payload, is_binary=is_binary)
+        sc = parsed.get("status_code")
+        smsg = str(parsed.get("status_msg") or "").strip()
+        item: Dict[str, Any] = {"status": http_status, "url": short_url}
+        if sc is not None and not is_binary:
+            item["status_code"] = sc
+        if smsg:
+            item["status_msg"] = smsg[:100]
+        summary.append(item)
+
+        if 400 <= http_status < 500:
+            rejected = True
+            reject_reason = reject_reason or f"recall_rejected_http_{http_status}"
+        elif sc is not None and sc != 0:
+            if sc in safety.AUTH_ERROR_CODES:
+                captcha_or_auth = True
+            else:
+                rejected = True
+                reject_reason = reject_reason or f"recall_rejected_code_{sc}"
+            if sc in safety.RATE_LIMIT_ERROR_CODES or (smsg and safety.RATE_LIMIT_MSG_RE.search(smsg)):
+                rate_limited = True
+            if smsg:
+                tr = safety.translate_douyin_error(sc, status_msg=smsg, action="chat_recall")
+                if tr.get("pause_for_human"):
+                    captcha_or_auth = True
+                if tr.get("error_category") == "rate_limited":
+                    rate_limited = True
+
+    for rid, meta in tap.pending.items():
+        if rid in seen_rids or rid in failed_rids:
+            continue
+        u = str(meta.get("url") or "")
+        if not u:
+            continue
+        http_status = int(meta.get("status") or 0)
+        summary.append({"status": http_status or None, "url": u.split("?")[0][-70:]})
+        if 400 <= http_status < 500:
+            rejected = True
+            reject_reason = reject_reason or f"recall_rejected_http_{http_status}"
+
+    return summary, {
+        "rejected": rejected,
+        "reject_reason": reject_reason,
+        "captcha_or_auth": captcha_or_auth,
+        "rate_limited": rate_limited,
+    }
 
 
 def _probe_message_list_metrics(cdp: Any) -> Optional[Dict[str, Any]]:
@@ -813,32 +965,57 @@ def recall_message_in_open_chat(
     """
     Recall one of OUR OWN messages (is_from_me == True) via right-click -> "撤回".
     Hard-refuses recalling any message not sent by self BEFORE right-clicking.
+    Post-click verification requires `collect_chat_messages` to succeed (`ok=True`) AND the target
+    message to genuinely disappear or flip to recalled state; historical recall notices or transient
+    read failures can NEVER produce a false-positive `recalled=True`.
     """
     collected = collect_chat_messages(cdp, chat_name, limit=30)
-    if not collected.get("ok"):
-        return {"ok": False, "error": collected.get("error") or "cannot_read_messages"}
+    if not isinstance(collected, dict) or not collected.get("ok"):
+        return {
+            "ok": False,
+            "dispatched": False,
+            "recalled": False,
+            "error": (collected.get("error") if isinstance(collected, dict) else None) or "cannot_read_messages",
+        }
 
-    target = select_quote_message_candidate(collected["messages"], target_query)
+    before_msgs = list(collected.get("messages") or [])
+    target = select_quote_message_candidate(before_msgs, target_query)
     if not target:
         return {
             "ok": False,
+            "dispatched": False,
+            "recalled": False,
             "error": f"recall_target_not_found:{target_query}",
-            "checked_messages": len(collected["messages"]),
+            "checked_messages": len(before_msgs),
         }
+
+    target_mid = str(target.get("msg_id") or "").strip()
+    target_text = str(target.get("text") or "").strip()
+    target_kind = str(target.get("kind") or "text").strip()
 
     # STRICT OWNERSHIP GUARD: never recall another user's message
     if not target.get("is_from_me"):
         return {
             "ok": False,
+            "dispatched": False,
+            "recalled": False,
             "error": "cannot_recall_other_users_message",
-            "target_msg_id": target.get("msg_id") or "",
+            "target_mid": target_mid,
+            "target_msg_id": target_mid,
             "target_sender": target.get("sender") or "",
             "is_from_me": False,
         }
 
     menu = open_message_context_menu(cdp, int(target["box_idx"]))
     if not menu.get("ok"):
-        out = {"ok": False, "error": menu.get("error") or "context_menu_failed", "target_msg_id": target.get("msg_id") or ""}
+        out = {
+            "ok": False,
+            "dispatched": False,
+            "recalled": False,
+            "error": menu.get("error") or "context_menu_failed",
+            "target_mid": target_mid,
+            "target_msg_id": target_mid,
+        }
         for k in ("diag_screenshot", "diag_bytes", "diag_hint"):
             if k in menu:
                 out[k] = menu[k]
@@ -853,10 +1030,13 @@ def recall_message_in_open_chat(
             dismiss_context_menu(cdp)
             return {
                 "ok": False,
+                "dispatched": False,
+                "recalled": False,
                 "error": "recall_option_not_available_maybe_expired",
                 "available_menu_items": button_labels,
-                "target_msg_id": target.get("msg_id") or "",
-                "target_text": str(target.get("text") or "")[:80],
+                "target_mid": target_mid,
+                "target_msg_id": target_mid,
+                "target_text": target_text[:80],
             }
 
         if dry_run:
@@ -864,17 +1044,45 @@ def recall_message_in_open_chat(
             return {
                 "ok": True,
                 "dry_run": True,
+                "dispatched": False,
                 "recalled": False,
                 "recall_available": True,
                 "available_menu_items": button_labels,
-                "target_msg_id": target.get("msg_id") or "",
-                "target_text": str(target.get("text") or "")[:80],
+                "target_mid": target_mid,
+                "target_msg_id": target_mid,
+                "target_text": target_text[:80],
             }
 
+        # Pre-click baseline: capture recall notice count & message fingerprint counts BEFORE clicking "撤回"
+        notice_before_probe = _probe_recall_notice(cdp)
+        recall_notice_count_before = int(notice_before_probe.get("recall_notice_count") or 0)
+        before_same_text_count = (
+            sum(
+                1
+                for m in before_msgs
+                if m.get("is_from_me")
+                and not _is_msg_recalled(m, target_text)
+                and str(m.get("text") or "").strip() == target_text
+            )
+            if target_text
+            else 0
+        )
+        before_self_kind_count = sum(
+            1
+            for m in before_msgs
+            if m.get("is_from_me")
+            and not _is_msg_recalled(m, target_text)
+            and str(m.get("kind") or "text").strip() == target_kind
+        )
+
         tap = CDPNetworkTap(
-            routes={"im_recall": r"(?:recall|message/recall|/im/|im_api)"},
+            routes={
+                "im_recall": lambda u: bool(
+                    _IM_RECALL_URL_RE.search(u) and not _IM_RECALL_EXCLUDE_RE.search(u)
+                )
+            },
             submit_routes=("im_recall",),
-            immediate_fetch=False,
+            immediate_fetch=True,
         )
         try:
             tap.enable(cdp)
@@ -893,50 +1101,139 @@ def recall_message_in_open_chat(
             click_point(cdp, confirm_pt["x"], confirm_pt["y"], human=True)
             confirm_clicked = True
 
-        target_mid = str(target.get("msg_id") or "")
-        target_text = str(target.get("text") or "").strip()
         removed = False
-        recall_notice_seen = False
+        recall_notice_count_after = recall_notice_count_before
+        recall_notice_seen = bool(notice_before_probe.get("has_recall_notice"))
+        notice_incremented = False
+        toast_text = ""
+        explicit_reject = False
+        reject_reason = ""
+        captcha_or_auth = False
+        rate_limited = False
+        any_read_ok = False
+        last_still_there: Optional[bool] = None
+
         dl = time.time() + 3.0
-        while time.time() < dl:
+        while True:
             cdp.pump_events(0.35)
             drain_network_tap(tap, cdp)
+
+            seen_toast = safety.capture_visible_toast(cdp)
+            if seen_toast:
+                toast_text = seen_toast
+                toast_cls = errors.classify_toast(toast_text, domain="chat")
+                if toast_cls.get("pause_for_human"):
+                    captcha_or_auth = True
+                elif toast_cls.get("is_definite_failure") or _RECALL_REJECT_TOAST_RE.search(toast_text):
+                    explicit_reject = True
+                    reject_reason = f"recall_rejected_toast:{toast_text[:80]}"
+                if toast_cls.get("is_rate_limited") or safety.RATE_LIMIT_MSG_RE.search(toast_text):
+                    rate_limited = True
+                    if not captcha_or_auth:
+                        explicit_reject = True
+                        reject_reason = reject_reason or f"recall_rejected_rate_limit:{toast_text[:80]}"
+
+            _, xhr_info = _extract_recall_xhrs_from_tap(tap)
+            if xhr_info["captcha_or_auth"]:
+                captcha_or_auth = True
+            if xhr_info["rate_limited"]:
+                rate_limited = True
+            if xhr_info["rejected"] and not captcha_or_auth:
+                explicit_reject = True
+                reject_reason = reject_reason or xhr_info["reject_reason"]
+
             after_col = collect_chat_messages(cdp, chat_name, limit=30)
-            after_msgs = after_col.get("messages") or [] if after_col.get("ok") else []
-            if target_mid:
-                still_there = any(
-                    str(m.get("msg_id") or "") == target_mid
-                    and "撤回了一条消息" not in str(m.get("text") or "")
-                    and (not target_text or str(m.get("text") or "").strip() == target_text)
-                    for m in after_msgs
-                )
-            else:
-                still_there = any(
-                    m.get("is_from_me") and target_text and str(m.get("text") or "").strip() == target_text
-                    for m in after_msgs
-                )
-            recall_notice_seen = bool(call_js_fn(cdp, _CHECK_RECALL_NOTICE_JS))
-            if not still_there or recall_notice_seen:
-                removed = True
+            notice_probe = _probe_recall_notice(cdp)
+            if notice_probe.get("ok"):
+                recall_notice_count_after = int(notice_probe.get("recall_notice_count") or 0)
+                recall_notice_seen = bool(notice_probe.get("has_recall_notice"))
+                notice_incremented = recall_notice_count_after > recall_notice_count_before
+
+            # CRITICAL: ONLY evaluate still_there when collect_chat_messages genuinely succeeded (ok is True).
+            # NEVER treat a read failure as still_there=False, and NEVER let recall_notice_seen override still_there=True!
+            if isinstance(after_col, dict) and after_col.get("ok") is True and isinstance(after_col.get("messages"), list):
+                any_read_ok = True
+                after_msgs = after_col["messages"]
+                if target_mid:
+                    still_there = any(
+                        str(m.get("msg_id") or "").strip() == target_mid
+                        and not _is_msg_recalled(m, target_text)
+                        for m in after_msgs
+                    )
+                elif target_text:
+                    after_same_text_count = sum(
+                        1
+                        for m in after_msgs
+                        if m.get("is_from_me")
+                        and not _is_msg_recalled(m, target_text)
+                        and str(m.get("text") or "").strip() == target_text
+                    )
+                    still_there = not (before_same_text_count > 0 and after_same_text_count < before_same_text_count)
+                else:
+                    after_self_kind_count = sum(
+                        1
+                        for m in after_msgs
+                        if m.get("is_from_me")
+                        and not _is_msg_recalled(m, target_text)
+                        and str(m.get("kind") or "text").strip() == target_kind
+                    )
+                    still_there = not (
+                        before_self_kind_count > 0
+                        and after_self_kind_count < before_self_kind_count
+                        and notice_incremented
+                    )
+
+                last_still_there = still_there
+                if not still_there:
+                    removed = True
+                    break
+
+            if captcha_or_auth or explicit_reject or time.time() >= dl:
                 break
 
-        recall_xhrs: List[Dict[str, Any]] = []
-        for meta in tap.pending.values():
-            u = str(meta.get("url") or "")
-            if u:
-                recall_xhrs.append({"status": meta.get("status"), "url": u.split("?")[0][-70:]})
+        recall_xhrs, xhr_final = _extract_recall_xhrs_from_tap(tap)
+        if not removed:
+            if xhr_final["captcha_or_auth"]:
+                captcha_or_auth = True
+            if xhr_final["rate_limited"]:
+                rate_limited = True
+            if xhr_final["rejected"] and not captcha_or_auth:
+                explicit_reject = True
+                reject_reason = reject_reason or xhr_final["reject_reason"]
 
-        return {
-            "ok": removed,
+        res_out: Dict[str, Any] = {
+            "ok": bool(removed),
             "dry_run": False,
-            "recalled": True,
-            "verified": removed,
-            "recall_notice_seen": recall_notice_seen,
+            "dispatched": True,
+            "recalled": bool(removed),
+            "verified": bool(removed),
+            "rejected": bool(explicit_reject and not removed),
+            "reject_reason": reject_reason if (explicit_reject and not removed) else "",
+            "captcha_or_auth": bool(captcha_or_auth and not removed),
+            "rate_limited": bool(rate_limited and not removed),
+            "toast_text": toast_text,
+            "recall_notice_seen": bool(recall_notice_seen),
+            "recall_notice_count_before": recall_notice_count_before,
+            "recall_notice_count_after": recall_notice_count_after,
+            "recall_notice_incremented": bool(notice_incremented),
             "confirm_clicked": confirm_clicked,
+            "target_mid": target_mid,
             "target_msg_id": target_mid,
             "target_text": target_text[:80],
             "recall_xhrs": recall_xhrs[:6],
         }
+        if last_still_there is not None:
+            res_out["target_still_present"] = bool(last_still_there)
+        if not removed:
+            if captcha_or_auth:
+                res_out["error"] = "recall_captcha_or_auth"
+            elif explicit_reject:
+                res_out["error"] = reject_reason or "recall_rejected"
+            elif not any_read_ok:
+                res_out["error"] = "recall_verify_messages_unreadable"
+            else:
+                res_out["error"] = "recall_verify_timeout"
+        return res_out
     finally:
         if _is_context_menu_open(cdp):
             dismiss_context_menu(cdp)
@@ -944,6 +1241,9 @@ def recall_message_in_open_chat(
 
 
 __all__ = [
+    "_CHECK_RECALL_NOTICE_JS",
+    "_RECALL_REJECT_TOAST_RE",
+    "_probe_recall_notice",
     "_probe_message_list_metrics",
     "collect_chat_messages",
     "scroll_chat_history_up",

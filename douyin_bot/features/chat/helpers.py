@@ -339,6 +339,8 @@ def resolve_chat_messages(
         }
         if sid:
             entry["sender_id"] = sid
+        if it.get("is_recalled"):
+            entry["is_recalled"] = True
         if time_dom and time_fmt and time_dom != time_fmt:
             entry["time_label"] = time_dom
         if it.get("quoted"):
