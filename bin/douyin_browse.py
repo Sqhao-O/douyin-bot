@@ -67,6 +67,7 @@ from douyin_bot.features.browse import (  # noqa: E402, F401
     _scan_notification_popover_cards,
     _scroll_notifications_popover,
     _select_notifications_filter,
+    _select_worst_exit_code,
     _settle_feed_item_hydration,
     _trigger_notifications_panel,
     _wrap_handler,
