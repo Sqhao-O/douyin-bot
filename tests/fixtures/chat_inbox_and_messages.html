@@ -6,14 +6,19 @@
   <aside id="left-sidebar">
     <input class="semi-input" placeholder="搜索" />
     <div class="left-scroll-container" style="overflow-y:scroll;height:660px;width:303px;">
-      <div data-e2e="conversation-item">
+      <div data-e2e="conversation-item" class="conversationConversationItemwrapper conversationConversationItemcurConversation" aria-selected="true">
         <div>SamplePeer</div>
         <div class="commonStreakstreakContainer"><span class="commonStreaknormalText">42</span></div>
         <div>14:20</div>
         <div>最新一条消息预览</div>
         <span class="semi-badge-count">3</span>
       </div>
-      <div data-e2e="conversation-item">
+      <div data-e2e="conversation-item" class="conversationConversationItemwrapper">
+        <div>PreviewCollisionPeer</div>
+        <div>13:50</div>
+        <div>SampleGroupChat</div>
+      </div>
+      <div data-e2e="conversation-item" class="conversationConversationItemwrapper">
         <div>SampleGroupChat</div>
         <div>昨天 21:00</div>
         <div>群消息摘要</div>
@@ -24,6 +29,7 @@
 
   <!-- Right message list: column-reverse, index 0 = newest -->
   <main id="chat-main">
+    <header data-e2e="chat-header" class="chatHeaderTitle">SamplePeer</header>
     <div class="message-list-scroller" style="display:flex;flex-direction:column-reverse;overflow-y:auto;">
       <!-- Box 0 (newest): Failed self message with red exclamation retry status -->
       <div class="msg-box" data-box-role="failed-self">

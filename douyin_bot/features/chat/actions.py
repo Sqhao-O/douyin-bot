@@ -174,7 +174,13 @@ def send_chat_message(
     def _audit_remote(ctx: WriteWorkflowContext) -> Dict[str, Any]:
         opened = _ensure_open(ctx.cdp, chat)
         ctx.extra["opened"] = opened
-        if opened.get("ok") and clean_text:
+        if not opened.get("ok"):
+            return {
+                "error": opened.get("error") or "chat_open_failed",
+                "exit_code": EXIT_FAILED_DEFINITE,
+                "chat_open": opened,
+            }
+        if clean_text:
             recent = collect_chat_messages(ctx.cdp, chat, limit=15)
             if recent.get("ok"):
                 matched = next(
