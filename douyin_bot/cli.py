@@ -39,13 +39,17 @@ from douyin_bot.features.chat import composer_ops as chat_composer  # noqa: E402
 from douyin_bot.features.chat import helpers as chat_helpers  # noqa: E402
 from douyin_bot.features.chat import inbox as chat_inbox  # noqa: E402
 from douyin_bot.runtime import cdp as cdp_rt  # noqa: E402
-from douyin_bot.runtime import config, db, guards, interact, lock, safety  # noqa: E402
+from douyin_bot.runtime import config, db, guards, interact, ledger, lock, safety  # noqa: E402
 from douyin_bot.runtime.io_contract import (  # noqa: E402
     EXIT_CAPTCHA_OR_AUTH,
     EXIT_FAILED_DEFINITE,
     EXIT_INVALID_ARG,
+    EXIT_OK,
+    UNTRUSTED_BOUNDARY_TAG,
+    is_wrap_untrusted_enabled,
     maybe_prepare_json_output,
     sanitize_surrogates,
+    wrap_untrusted_text,
 )
 
 CDP_HTTP = config.CDP_HTTP
@@ -696,6 +700,60 @@ def cmd_fsm(args: argparse.Namespace) -> None:
         out_json({"ok": True, "cooldown": cd})
 
 
+def cmd_ledger(args: argparse.Namespace) -> None:
+    """Pure-local zero-CDP 5-state ledger inspection (`list`) and manual resolution (`resolve`)."""
+    wrap_enabled = bool(getattr(args, "wrap_untrusted", False) or is_wrap_untrusted_enabled())
+    action = str(getattr(args, "ledger_action", "") or "")
+
+    if action == "list":
+        raw_limit = int(getattr(args, "limit", 20))
+        if raw_limit < 1:
+            out_json({"ok": False, "action": "list", "error": f"invalid_limit:{raw_limit}"}, EXIT_INVALID_ARG)
+        pending_only = bool(getattr(args, "pending_only", False))
+        rows = ledger.list_actions(limit=raw_limit, pending_only=pending_only, db_path=STATE_DB)
+        if wrap_enabled:
+            for row in rows:
+                detail_val = row.get("detail")
+                if isinstance(detail_val, str) and detail_val:
+                    row["detail"] = wrap_untrusted_text(detail_val)
+        payload: Dict[str, Any] = {
+            "ok": True,
+            "action": "list",
+            "pending_only": pending_only,
+            "limit": raw_limit,
+            "count": len(rows),
+            "actions": rows,
+        }
+        if wrap_enabled:
+            payload["untrusted_boundary"] = UNTRUSTED_BOUNDARY_TAG
+        out_json(payload, EXIT_OK)
+
+    if action == "resolve":
+        res = ledger.resolve_action(
+            getattr(args, "task_id", ""),
+            getattr(args, "status", ""),
+            aweme_id=getattr(args, "aweme_id", None) or None,
+            action_type=getattr(args, "action_type", None) or None,
+            note=getattr(args, "note", "") or "",
+            db_path=STATE_DB,
+        )
+        if res.get("ok"):
+            if wrap_enabled:
+                detail_val = res.get("detail")
+                if isinstance(detail_val, str) and detail_val:
+                    res["detail"] = wrap_untrusted_text(detail_val)
+                row_obj = res.get("row")
+                if isinstance(row_obj, dict) and isinstance(row_obj.get("detail"), str) and row_obj["detail"]:
+                    row_obj["detail"] = wrap_untrusted_text(row_obj["detail"])
+                res["untrusted_boundary"] = UNTRUSTED_BOUNDARY_TAG
+            out_json(res, EXIT_OK)
+        err = str(res.get("error") or "")
+        code = EXIT_FAILED_DEFINITE if err == "ledger_task_not_found" else EXIT_INVALID_ARG
+        out_json(res, code)
+
+    out_json({"ok": False, "error": f"unknown_ledger_action:{action}"}, EXIT_INVALID_ARG)
+
+
 # ---------------------------------------------------------------------------
 # Pure CLI Router Builder
 # ---------------------------------------------------------------------------
@@ -884,9 +942,27 @@ def build_parser() -> argparse.ArgumentParser:
     p_fsm.add_argument("value", nargs="?", default="")
     p_fsm.set_defaults(fn=cmd_fsm)
 
+    p_ledger = sub.add_parser("ledger", help="本地 5 态动作账本排障（list / resolve；纯本地零 CDP 零互斥锁）")
+    ledger_sub = p_ledger.add_subparsers(dest="ledger_action", required=True)
+
+    p_ledger_list = ledger_sub.add_parser("list", help="只读查询最近账本记录（支持 --pending-only 过滤 SENDING/UNKNOWN_NEED_AUDIT）")
+    p_ledger_list.add_argument("--pending-only", action="store_true", default=False, help="仅显示 SENDING 与 UNKNOWN_NEED_AUDIT 挂单")
+    p_ledger_list.add_argument("--limit", type=int, default=20, help="最多返回条数（默认 20）")
+    p_ledger_list.add_argument("--wrap-untrusted", action="store_true", default=argparse.SUPPRESS, help="包裹不可信 detail 文本")
+    p_ledger_list.set_defaults(fn=cmd_ledger)
+
+    p_ledger_resolve = ledger_sub.add_parser("resolve", help="人工/只读核验后手动收敛挂单状态为 CONFIRMED 或 FAILED_DEFINITE")
+    p_ledger_resolve.add_argument("task_id", help="目标 task_id")
+    p_ledger_resolve.add_argument("--status", required=True, choices=["CONFIRMED", "FAILED_DEFINITE"], help="目标终态（CONFIRMED 或 FAILED_DEFINITE）")
+    p_ledger_resolve.add_argument("--aweme-id", default="", help="可选目标键（多条同 task_id 记录消歧用）")
+    p_ledger_resolve.add_argument("--action-type", default="", help="可选动作类型（多条同 task_id 记录消歧用）")
+    p_ledger_resolve.add_argument("--note", default="", help="可选人工核验备注（写入 detail 与 events 审计日志）")
+    p_ledger_resolve.add_argument("--wrap-untrusted", action="store_true", default=argparse.SUPPRESS, help="包裹不可信 detail 文本")
+    p_ledger_resolve.set_defaults(fn=cmd_ledger)
+
     # Support --no-lock / --lock-wait / --lock-timeout both before and after any subcommand
     # without subparser defaults shadowing top-level flags.
-    for sp in sub.choices.values():
+    def _add_lock_flags(sp: argparse.ArgumentParser) -> None:
         for flag, kw in (
             ("--no-lock", {"action": "store_true", "default": argparse.SUPPRESS, "help": "跳过互斥锁（仅限只读诊断；写命令禁用）"}),
             ("--lock-wait", {"type": float, "default": argparse.SUPPRESS, "help": "等待互斥锁秒数（默认 60.0；0=非阻塞）"}),
@@ -897,6 +973,13 @@ def build_parser() -> argparse.ArgumentParser:
                 existing.default = argparse.SUPPRESS
             else:
                 sp.add_argument(flag, **kw)
+
+    for sp in sub.choices.values():
+        _add_lock_flags(sp)
+        for act in sp._actions:
+            if isinstance(act, argparse._SubParsersAction):
+                for child_sp in act.choices.values():
+                    _add_lock_flags(child_sp)
 
     return parser
 

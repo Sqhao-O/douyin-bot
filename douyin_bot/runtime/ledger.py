@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 from . import config, db
-from .io_contract import EXIT_FAILED_DEFINITE, EXIT_OK, EXIT_UNKNOWN_AUDIT
+from .io_contract import EXIT_FAILED_DEFINITE, EXIT_OK, EXIT_UNKNOWN_AUDIT, sanitize_surrogates
 
 DEFAULT_DB: Path = config.STATE_DB
 
@@ -48,6 +48,16 @@ BLOCK_SEND_STATUSES = frozenset({
     STATUS_SENDING,
     STATUS_CONFIRMED,
     STATUS_UNKNOWN_NEED_AUDIT,
+})
+
+PENDING_AUDIT_STATUSES = frozenset({
+    STATUS_SENDING,
+    STATUS_UNKNOWN_NEED_AUDIT,
+})
+
+RESOLVABLE_TARGET_STATUSES = frozenset({
+    STATUS_CONFIRMED,
+    STATUS_FAILED_DEFINITE,
 })
 
 AUTO_TASK_ID_PREFIX = "auto_"
@@ -447,6 +457,130 @@ def list_task(task_id: str, db_path: Optional[Union[Path, str]] = None) -> List[
     return [dict(r) for r in rows]
 
 
+def list_actions(
+    limit: int = 20,
+    pending_only: bool = False,
+    db_path: Optional[Union[Path, str]] = None,
+) -> List[Dict[str, Any]]:
+    """Read-only query of recent douyin_actions rows ordered by updated_at DESC, id DESC."""
+    resolved = _resolve_ledger_db(db_path)
+    if not resolved.exists():
+        return []
+    eff_limit = max(1, int(limit))
+    sql = "SELECT * FROM douyin_actions "
+    params: Tuple[Any, ...]
+    if pending_only:
+        sql += "WHERE status IN (?, ?) ORDER BY updated_at DESC, id DESC LIMIT ?"
+        params = (STATUS_SENDING, STATUS_UNKNOWN_NEED_AUDIT, eff_limit)
+    else:
+        sql += "ORDER BY updated_at DESC, id DESC LIMIT ?"
+        params = (eff_limit,)
+    try:
+        with db.open_db(resolved, ensure_schema=False) as con:
+            rows = con.execute(sql, params).fetchall()
+    except sqlite3.OperationalError:
+        return []
+    return [dict(r) for r in rows]
+
+
+def resolve_action(
+    task_id: str,
+    status: str,
+    aweme_id: Optional[str] = None,
+    action_type: Optional[str] = None,
+    note: str = "",
+    db_path: Optional[Union[Path, str]] = None,
+) -> Dict[str, Any]:
+    """Manually resolve a ledger row to CONFIRMED or FAILED_DEFINITE with an events audit log."""
+    clean_tid = str(task_id or "").strip()
+    if not clean_tid:
+        return {"ok": False, "action": "resolve", "error": "invalid_task_id", "task_id": clean_tid}
+
+    clean_status = str(status or "").strip().upper()
+    if clean_status not in RESOLVABLE_TARGET_STATUSES:
+        return {
+            "ok": False, "action": "resolve", "error": f"invalid_resolve_status:{clean_status}",
+            "allowed_statuses": sorted(RESOLVABLE_TARGET_STATUSES), "task_id": clean_tid,
+        }
+
+    clean_aweme = str(aweme_id or "").strip()
+    clean_action = str(action_type or "").strip()
+    clean_note = str(sanitize_surrogates(note or "")).strip()[:240]
+    not_found = {
+        "ok": False, "action": "resolve", "error": "ledger_task_not_found",
+        "task_id": clean_tid, "aweme_id": clean_aweme or None, "action_type": clean_action or None,
+    }
+    resolved = _resolve_ledger_db(db_path)
+    if not resolved.exists():
+        return not_found
+
+    clauses, params = ["task_id = ?"], [clean_tid]
+    if clean_aweme:
+        clauses.append("aweme_id = ?")
+        params.append(clean_aweme)
+    if clean_action:
+        clauses.append("action_type = ?")
+        params.append(clean_action)
+
+    with contextlib.closing(_connect(resolved)) as con:
+        con.execute("BEGIN IMMEDIATE")
+        try:
+            rows = con.execute(
+                f"SELECT * FROM douyin_actions WHERE {' AND '.join(clauses)} ORDER BY id ASC",
+                tuple(params),
+            ).fetchall()
+            if not rows:
+                con.execute("COMMIT")
+                return not_found
+            if len(rows) > 1:
+                matches = [
+                    {k: r[k] for k in ("id", "task_id", "aweme_id", "action_type", "status")}
+                    for r in rows
+                ]
+                con.execute("COMMIT")
+                return {
+                    "ok": False, "action": "resolve", "error": "ledger_task_ambiguous",
+                    "detail": "Multiple ledger rows match task_id; specify --aweme-id and/or --action-type.",
+                    "task_id": clean_tid, "matches": matches,
+                }
+
+            row = rows[0]
+            prev_status = str(row["status"])
+            prev_detail = str(row["detail"] or "").strip()
+            audit_tag = f"manual_resolve:{prev_status}->{clean_status}" + (f"({clean_note})" if clean_note else "")
+            if prev_detail:
+                max_prev = max(0, 500 - len(audit_tag) - 3)
+                new_detail = f"{prev_detail[:max_prev]} | {audit_tag}" if max_prev > 0 else audit_tag[:500]
+            else:
+                new_detail = audit_tag[:500]
+
+            con.execute(
+                "UPDATE douyin_actions SET status = ?, detail = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                (clean_status, new_detail, int(row["id"])),
+            )
+            updated = con.execute("SELECT * FROM douyin_actions WHERE id = ?", (int(row["id"]),)).fetchone()
+            con.execute("COMMIT")
+        except Exception:
+            if con.in_transaction:
+                con.execute("ROLLBACK")
+            raise
+
+    row_dict = dict(updated)
+    event_detail = (
+        f"task_id={clean_tid} aweme_id={row_dict['aweme_id']} "
+        f"action_type={row_dict['action_type']} {prev_status}->{clean_status}"
+        + (f" note={clean_note}" if clean_note else "")
+    )
+    db.log_event("INFO", "ledger_resolve", event_detail, db_path=resolved)
+    return {
+        "ok": True, "action": "resolve", "id": row_dict["id"],
+        "task_id": row_dict["task_id"], "aweme_id": row_dict["aweme_id"],
+        "action_type": row_dict["action_type"], "previous_status": prev_status,
+        "status": row_dict["status"], "detail": row_dict["detail"],
+        "note": clean_note, "updated_at": row_dict["updated_at"], "row": row_dict,
+    }
+
+
 def delete_task(task_id: str, db_path: Optional[Union[Path, str]] = None) -> int:
     with contextlib.closing(_connect(db_path)) as con:
         con.execute("BEGIN IMMEDIATE")
@@ -612,6 +746,8 @@ __all__ = [
     "STATUS_UNKNOWN_NEED_AUDIT",
     "VALID_STATUSES",
     "BLOCK_SEND_STATUSES",
+    "PENDING_AUDIT_STATUSES",
+    "RESOLVABLE_TARGET_STATUSES",
     "AUTO_TASK_ID_PREFIX",
     "SCHEMA_SQL",
     "resolve_task_id",
@@ -624,6 +760,8 @@ __all__ = [
     "mark",
     "release_for_retry_after_audit",
     "list_task",
+    "list_actions",
+    "resolve_action",
     "delete_task",
     "ActionHandle",
     "run_self_test",
