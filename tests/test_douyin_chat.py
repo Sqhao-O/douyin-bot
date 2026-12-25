@@ -2514,5 +2514,731 @@ class TestIssue15ImSendXhrArbiterRegression(unittest.TestCase):
         self.assertEqual(v_fail["exit_code"], EXIT_UNKNOWN_AUDIT)
 
 
+class TestChatSwitchIdentityAndAntiMismatch(unittest.TestCase):
+    """Issue #14 regressions: strict conversation identity matching, anti-preview-text misclick, and fail-closed switch verify."""
+
+    def test_node_chat_probe_find_visible_conversation_anti_preview_and_disambiguation(self):
+        """
+        Execute real `douyin_bot/js/chat_probe.js` in Node VM verifying:
+          1) Preview descendant text matching `target` is NEVER matched or clicked (both 1-on-1 DM with empty coreInfo.name & group chat).
+          2) 3-level Object.create Fiber prototype chain is read strictly via named properties (trapping accidental Object.keys).
+          3) Duplicate same-name visible conversations return explicit `{ambiguous: true, count: 2, conversation_ids: [...]}` without `conversation_id`,
+             and select the exact card when `conversation_id` is passed.
+          4) Search-popover fallback (when `[data-e2e="conversation-item"]` is hidden 0x0) also ignores preview snippets.
+        """
+        if NODE_BIN is None:
+            self.skipTest("node binary not available on host")
+
+        chat_probe_path = str(JS_DIR / "chat_probe.js")
+        harness = f"""
+const fs = require('fs');
+const vm = require('vm');
+const src = fs.readFileSync({json.dumps(chat_probe_path)}, 'utf8');
+
+function makeProtoConv(cfg) {{
+  // 3-layer Object.create prototype chain; trap Object.keys via Proxy to catch redline violations!
+  const l1 = {{
+    get id() {{ return cfg.id; }},
+    get type() {{ return cfg.type; }},
+    get bizType() {{ return cfg.type; }},
+    get coreInfo() {{ return cfg.coreInfo; }}
+  }};
+  const l2 = Object.create(l1);
+  const l3 = Object.create(l2);
+  return new Proxy(l3, {{
+    ownKeys() {{
+      throw new Error('REDLINE_VIOLATION_OBJECT_KEYS_ON_FIBER_CONV');
+    }}
+  }});
+}}
+
+function mk(cfg) {{
+  const attrs = cfg.attrs || {{}};
+  const el = {{
+    tagName: (cfg.tag || 'DIV').toUpperCase(),
+    className: cfg.className || '',
+    innerText: cfg.text || '',
+    textContent: cfg.text || '',
+    children: [],
+    parentElement: null,
+    style: cfg.style || {{ display: 'block', visibility: 'visible', opacity: '1' }},
+    getAttribute: (k) => (k in attrs ? attrs[k] : null),
+    getBoundingClientRect: () => cfg.rect || {{ left: 0, top: 60, width: 300, height: 64, right: 300, bottom: 124 }},
+    querySelector: (s) => (cfg.qs && cfg.qs[s]) || null,
+    querySelectorAll: (s) => (cfg.qsa && cfg.qsa[s]) || [],
+    closest: (s) => (cfg.closest && cfg.closest[s]) || null
+  }};
+  for (const ch of (cfg.children || [])) {{
+    ch.parentElement = el;
+    el.children.push(ch);
+  }}
+  if (cfg.fiber) el.__reactFiber$i14 = cfg.fiber;
+  return el;
+}}
+
+// Card 0: Unrelated 1-on-1 DM whose latest message preview literally equals "TargetPeer" and "OnlyInPreview"
+const previewLeaf = mk({{
+  text: 'TargetPeer',
+  rect: {{ left: 60, top: 96, width: 120, height: 18, right: 180, bottom: 114 }}
+}});
+const convPreviewTrap = mk({{
+  attrs: {{ 'data-e2e': 'conversation-item' }},
+  className: 'conversationConversationItemwrapper',
+  text: 'PreviewCollisionPeer\\n13:50\\nTargetPeer',
+  rect: {{ left: 0, top: 60, width: 300, height: 64, right: 300, bottom: 124 }},
+  qsa: {{ 'div,span,p': [previewLeaf] }},
+  fiber: {{ memoizedProps: {{ conversation: makeProtoConv({{ id: '0:1:70001:70099', type: 1, coreInfo: {{ name: '' }} }}) }}, return: null }}
+}});
+previewLeaf.closest = (s) => s.includes('conversation-item') ? convPreviewTrap : null;
+
+// Card 1: Real 1-on-1 DM TargetPeer (type=1 -> coreInfo.name is EMPTY on live Douyin!)
+const convTargetDm = mk({{
+  attrs: {{ 'data-e2e': 'conversation-item' }},
+  className: 'conversationConversationItemwrapper',
+  text: 'TargetPeer\\n14:00\\nOnlyInPreview',
+  rect: {{ left: 0, top: 130, width: 300, height: 64, right: 300, bottom: 194 }},
+  fiber: {{ memoizedProps: {{ conversation: makeProtoConv({{ id: '0:1:70001:70002', type: 1, coreInfo: {{ name: '' }} }}) }}, return: null }}
+}});
+
+// Card 2: Group chat (type=2 -> coreInfo.name populated, 19-digit synthetic ID)
+const convGroup = mk({{
+  attrs: {{ 'data-e2e': 'conversation-item' }},
+  className: 'conversationConversationItemwrapper',
+  text: 'SampleGroupChat\\n昨天 21:00\\n群消息摘要',
+  rect: {{ left: 0, top: 200, width: 300, height: 64, right: 300, bottom: 264 }},
+  fiber: {{ memoizedProps: {{ conversation: makeProtoConv({{ id: '7000000000000000123', type: 2, coreInfo: {{ name: 'SampleGroupChat' }} }}) }}, return: null }}
+}});
+
+// Cards 3 & 4: Duplicate same-name visible conversations
+const convDup1 = mk({{
+  attrs: {{ 'data-e2e': 'conversation-item' }},
+  className: 'conversationConversationItemwrapper',
+  text: 'DupPeer\\n12:00\\n第一条消息',
+  rect: {{ left: 0, top: 270, width: 300, height: 64, right: 300, bottom: 334 }},
+  fiber: {{ memoizedProps: {{ conversation: makeProtoConv({{ id: '0:1:70001:70101', type: 1, coreInfo: {{ name: '' }} }}) }}, return: null }}
+}});
+const convDup2 = mk({{
+  attrs: {{ 'data-e2e': 'conversation-item' }},
+  className: 'conversationConversationItemwrapper',
+  text: 'DupPeer\\n11:00\\n第二条消息',
+  rect: {{ left: 0, top: 340, width: 300, height: 64, right: 300, bottom: 404 }},
+  fiber: {{ memoizedProps: {{ conversation: makeProtoConv({{ id: '0:1:70001:70102', type: 1, coreInfo: {{ name: '' }} }}) }}, return: null }}
+}});
+
+const sandbox = {{
+  window: {{ innerWidth: 1280, innerHeight: 720, location: {{ pathname: '/chat' }}, getComputedStyle: (el) => el.style || {{}} }},
+  document: {{
+    title: '抖音',
+    body: {{}},
+    querySelector: () => null,
+    querySelectorAll(s) {{
+      if (s === '[data-e2e="conversation-item"]') return [convPreviewTrap, convTargetDm, convGroup, convDup1, convDup2];
+      if (s === 'div,span,p,li') return [previewLeaf];
+      return [];
+    }}
+  }}
+}};
+
+const fn = vm.runInNewContext(src, sandbox);
+
+const hitTarget = fn({{ action: 'find_visible_conversation', target: 'TargetPeer' }});
+const hitPreviewOnly = fn({{ action: 'find_visible_conversation', target: 'OnlyInPreview' }});
+const hitGroup = fn({{ action: 'find_visible_conversation', target: 'SampleGroupChat' }});
+const dupNoId = fn({{ action: 'find_visible_conversation', target: 'DupPeer' }});
+const dupWithId = fn({{ action: 'find_visible_conversation', target: 'DupPeer', conversation_id: '0:1:70001:70102' }});
+const dupMissingId = fn({{ action: 'find_visible_conversation', target: 'DupPeer', conversation_id: '0:1:70001:70999' }});
+
+// Search popover fallback (when conversation-item list is hidden 0x0):
+// Row A has title OtherPeer and preview SearchTarget; Row B has title SearchTarget and snippet 最近联系
+const searchPreviewEl = mk({{
+  className: 'searchResultDesc',
+  text: 'SearchTarget',
+  rect: {{ left: 60, top: 150, width: 160, height: 18, right: 220, bottom: 168 }}
+}});
+const searchPlainPreviewEl = mk({{
+  className: 'plainNode',
+  text: 'SearchTarget',
+  rect: {{ left: 60, top: 150, width: 160, height: 18, right: 220, bottom: 168 }}
+}});
+const searchRowWrong = mk({{
+  className: 'searchResultItem',
+  text: 'OtherPeer\\nSearchTarget',
+  rect: {{ left: 10, top: 120, width: 280, height: 56, right: 290, bottom: 176 }},
+  children: [searchPreviewEl, searchPlainPreviewEl]
+}});
+const searchTitleEl = mk({{
+  className: 'searchResultName',
+  text: 'SearchTarget',
+  rect: {{ left: 60, top: 196, width: 160, height: 20, right: 220, bottom: 216 }}
+}});
+const searchRowRight = mk({{
+  className: 'searchResultItem',
+  text: 'SearchTarget\\n最近联系过',
+  rect: {{ left: 10, top: 186, width: 280, height: 56, right: 290, bottom: 242 }},
+  children: [searchTitleEl]
+}});
+const hiddenConv = mk({{
+  attrs: {{ 'data-e2e': 'conversation-item' }},
+  text: 'SearchTarget',
+  rect: {{ left: 0, top: 0, width: 0, height: 0, right: 0, bottom: 0 }}
+}});
+const searchSandbox = {{
+  window: {{ innerWidth: 1280, innerHeight: 720, location: {{ pathname: '/chat' }}, getComputedStyle: (el) => el.style || {{}} }},
+  document: {{
+    title: '抖音',
+    body: {{}},
+    querySelector: () => null,
+    querySelectorAll(s) {{
+      if (s === '[data-e2e="conversation-item"]') return [hiddenConv];
+      if (s === 'div,span,p,li') return [searchPreviewEl, searchPlainPreviewEl, searchTitleEl];
+      return [];
+    }}
+  }}
+}};
+const searchFn = vm.runInNewContext(src, searchSandbox);
+const searchHit = searchFn({{ action: 'find_visible_conversation', target: 'SearchTarget' }});
+
+console.log(JSON.stringify({{ hitTarget, hitPreviewOnly, hitGroup, dupNoId, dupWithId, dupMissingId, searchHit }}));
+"""
+        proc = subprocess.run([NODE_BIN, "-e", harness], capture_output=True, text=True, timeout=15, check=False)
+        self.assertEqual(proc.returncode, 0, f"Node find_visible_conversation harness failed:\n{proc.stderr}")
+        res = json.loads(proc.stdout.strip())
+
+        # TargetPeer MUST match Card 1 (y=162), NEVER Card 0 (y=92) whose preview text is "TargetPeer"!
+        self.assertTrue(res["hitTarget"]["found"])
+        self.assertEqual(res["hitTarget"]["conversation_id"], "0:1:70001:70002")
+        self.assertEqual(res["hitTarget"]["y"], 162.0)
+
+        # Preview-only string MUST NOT match at all (no fallback leak either!)
+        self.assertFalse(res["hitPreviewOnly"]["found"])
+        self.assertFalse(res["hitPreviewOnly"]["ambiguous"])
+
+        # Group chat matches via coreInfo.name & exposes 19-digit synthetic ID
+        self.assertTrue(res["hitGroup"]["found"])
+        self.assertEqual(res["hitGroup"]["conversation_id"], "7000000000000000123")
+        self.assertTrue(res["hitGroup"]["is_group"])
+
+        # Duplicate name without conversation_id -> explicit ambiguity (never clicks first!)
+        self.assertFalse(res["dupNoId"]["found"])
+        self.assertTrue(res["dupNoId"]["ambiguous"])
+        self.assertEqual(res["dupNoId"]["count"], 2)
+        self.assertEqual(res["dupNoId"]["conversation_ids"], ["0:1:70001:70101", "0:1:70001:70102"])
+
+        # Duplicate name WITH conversation_id -> picks exact 2nd card (y=372)
+        self.assertTrue(res["dupWithId"]["found"])
+        self.assertEqual(res["dupWithId"]["matched_by"], "conversation_id")
+        self.assertEqual(res["dupWithId"]["conversation_id"], "0:1:70001:70102")
+        self.assertEqual(res["dupWithId"]["y"], 372.0)
+
+        # Missing conversation_id does NOT guess by name
+        self.assertFalse(res["dupMissingId"]["found"])
+        self.assertFalse(res["dupMissingId"]["ambiguous"])
+
+        # Search popover fallback ignores preview row (y=148) and picks real title row (y=214)
+        self.assertTrue(res["searchHit"]["found"])
+        self.assertEqual(res["searchHit"]["matched_by"], "search_fallback")
+        self.assertEqual(res["searchHit"]["y"], 214.0)
+
+    def test_node_chat_probe_open_chat_graded_identity_and_transition_conflict(self):
+        """
+        Execute real `douyin_bot/js/chat_probe.js` (`action: "probe_open_chat"`) verifying:
+          1) Generic document.title ("抖音") still resolves active_conversation_id & active_conversation_name via Fiber + curConversation.
+          2) Mid-transition conflict (sidebar switched to B, right-pane messages still belong to A) sets pane_sidebar_conflict=true
+             and keeps active_conversation_id=A without polluting active_conversation_names with B.
+          3) Empty new chat (msg_count=0, has_input=true) resolves identity via active sidebar curConversation.
+          4) Right-pane header fallback works when sidebar is virtualized/empty and document.title == "抖音".
+        """
+        if NODE_BIN is None:
+            self.skipTest("node binary not available on host")
+
+        chat_probe_path = str(JS_DIR / "chat_probe.js")
+        harness = f"""
+const fs = require('fs');
+const vm = require('vm');
+const src = fs.readFileSync({json.dumps(chat_probe_path)}, 'utf8');
+
+function makeProtoConv(id, type, name) {{
+  const proto = {{ get id() {{ return id; }}, get type() {{ return type; }}, get coreInfo() {{ return {{ name }}; }} }};
+  return Object.create(Object.create(proto));
+}}
+function makeProtoMsg(convId) {{
+  const proto = {{ get conversationId() {{ return convId; }}, get isFromMe() {{ return false; }} }};
+  return Object.create(Object.create(proto));
+}}
+function mk(cfg) {{
+  const attrs = cfg.attrs || {{}};
+  const el = {{
+    tagName: (cfg.tag || 'DIV').toUpperCase(),
+    className: cfg.className || '',
+    innerText: cfg.text || '',
+    textContent: cfg.text || '',
+    parentElement: null,
+    style: cfg.style || {{ display: 'block', visibility: 'visible', opacity: '1' }},
+    getAttribute: (k) => (k in attrs ? attrs[k] : null),
+    getBoundingClientRect: () => cfg.rect || {{ left: 320, top: 640, width: 800, height: 60, right: 1120, bottom: 700 }},
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    closest: () => null
+  }};
+  if (cfg.fiber) el.__reactFiber$i14 = cfg.fiber;
+  return el;
+}}
+
+const msgInput = mk({{
+  attrs: {{ 'data-e2e': 'msg-input' }},
+  rect: {{ left: 320, top: 630, width: 800, height: 70, right: 1120, bottom: 700 }}
+}});
+const convA = mk({{
+  attrs: {{ 'data-e2e': 'conversation-item' }},
+  className: 'conversationConversationItemwrapper',
+  text: 'OldChat\\n13:00\\n旧消息',
+  rect: {{ left: 0, top: 60, width: 300, height: 64, right: 300, bottom: 124 }},
+  fiber: {{ memoizedProps: {{ conversation: makeProtoConv('0:1:70001:70001', 1, '') }}, return: null }}
+}});
+const convBActive = mk({{
+  attrs: {{ 'data-e2e': 'conversation-item' }},
+  className: 'conversationConversationItemwrapper conversationConversationItemcurConversation',
+  text: 'TargetPeer\\n14:00\\n你好',
+  rect: {{ left: 0, top: 130, width: 300, height: 64, right: 300, bottom: 194 }},
+  fiber: {{ memoizedProps: {{ conversation: makeProtoConv('0:1:70001:70002', 1, '') }}, return: null }}
+}});
+const msgFromB = mk({{
+  attrs: {{ 'data-e2e': 'msg-item-content' }},
+  text: '你好',
+  rect: {{ left: 360, top: 400, width: 120, height: 36, right: 480, bottom: 436 }},
+  fiber: {{ return: {{ memoizedProps: {{ message: makeProtoMsg('0:1:70001:70002') }}, return: null }} }}
+}});
+const msgFromOldA = mk({{
+  attrs: {{ 'data-e2e': 'msg-item-content' }},
+  text: '旧消息',
+  rect: {{ left: 360, top: 400, width: 120, height: 36, right: 480, bottom: 436 }},
+  fiber: {{ return: {{ memoizedProps: {{ message: makeProtoMsg('0:1:70001:70001') }}, return: null }} }}
+}});
+const rightHeader = mk({{
+  attrs: {{ 'data-e2e': 'chat-header' }},
+  text: 'HeaderOnlyPeer',
+  rect: {{ left: 340, top: 16, width: 220, height: 32, right: 560, bottom: 48 }}
+}});
+
+function runProbe(cfg) {{
+  const sandbox = {{
+    window: {{ innerWidth: 1280, innerHeight: 720, location: {{ pathname: '/chat' }}, getComputedStyle: (el) => el.style || {{}} }},
+    document: {{
+      title: cfg.title || '抖音',
+      body: {{}},
+      querySelector: (s) => (s === '[data-e2e="msg-input"]' ? (cfg.input || null) : null),
+      querySelectorAll(s) {{
+        if (s === '[data-e2e="conversation-item"]') return cfg.convs || [];
+        if (s === '[data-e2e="msg-item-content"]') return cfg.msgs || [];
+        if (s.includes('chat-header')) return cfg.headers || [];
+        return [];
+      }}
+    }}
+  }};
+  return vm.runInNewContext(src, sandbox)({{ action: 'probe_open_chat' }});
+}}
+
+const synced = runProbe({{ title: '抖音', input: msgInput, convs: [convA, convBActive], msgs: [msgFromB] }});
+const conflict = runProbe({{ title: 'TargetPeer', input: msgInput, convs: [convA, convBActive], msgs: [msgFromOldA] }});
+const emptyChat = runProbe({{ title: '抖音', input: msgInput, convs: [convA, convBActive], msgs: [] }});
+const headerOnly = runProbe({{ title: '抖音', input: msgInput, convs: [], msgs: [], headers: [rightHeader] }});
+
+console.log(JSON.stringify({{ synced, conflict, emptyChat, headerOnly }}));
+"""
+        proc = subprocess.run([NODE_BIN, "-e", harness], capture_output=True, text=True, timeout=15, check=False)
+        self.assertEqual(proc.returncode, 0, f"Node probe_open_chat harness failed:\n{proc.stderr}")
+        res = json.loads(proc.stdout.strip())
+
+        # Case 1: Synced 1-on-1 DM while document.title == "抖音"
+        self.assertTrue(res["synced"]["has_list"])
+        self.assertEqual(res["synced"]["non_generic_title"], "")
+        self.assertEqual(res["synced"]["active_conversation_id"], "0:1:70001:70002")
+        self.assertEqual(res["synced"]["active_conversation_name"], "TargetPeer")
+        self.assertFalse(res["synced"]["pane_sidebar_conflict"])
+
+        # Case 2: Mid-transition conflict (sidebar on B, messages still on A)
+        self.assertTrue(res["conflict"]["pane_sidebar_conflict"])
+        self.assertEqual(res["conflict"]["msg_conv_id"], "0:1:70001:70001")
+        self.assertEqual(res["conflict"]["sidebar_active_conv_id"], "0:1:70001:70002")
+        self.assertEqual(res["conflict"]["active_conversation_id"], "0:1:70001:70001")
+
+        # Case 3: Empty new chat (msg_count == 0, has_input == true)
+        self.assertTrue(res["emptyChat"]["has_list"])
+        self.assertTrue(res["emptyChat"]["has_input"])
+        self.assertEqual(res["emptyChat"]["msg_count"], 0)
+        self.assertEqual(res["emptyChat"]["active_conversation_id"], "0:1:70001:70002")
+        self.assertEqual(res["emptyChat"]["active_conversation_name"], "TargetPeer")
+        self.assertFalse(res["emptyChat"]["pane_sidebar_conflict"])
+
+        # Case 4: Right-pane header title fallback
+        self.assertEqual(res["headerOnly"]["header_title"], "HeaderOnlyPeer")
+        self.assertEqual(res["headerOnly"]["active_conversation_name"], "HeaderOnlyPeer")
+
+    def test_ensure_conversation_open_rejects_old_chat_with_msg_count_gt_0_on_missed_click(self):
+        """
+        Live-confirmed Issue #14 bug: Chat A is open (msg_count > 0), clicking a missed coordinate
+        leaves Chat A open -> MUST reject with chat_open_target_mismatch:<chat>, NEVER return ok=True!
+        """
+        fake_t = [100.0]
+
+        def _tick():
+            fake_t[0] += 1.2
+            return fake_t[0]
+
+        old_chat_state = {
+            "ok": True,
+            "title": "OldChat",
+            "non_generic_title": "OldChat",
+            "has_list": True,
+            "msg_count": 12,
+            "has_input": True,
+            "active_conversation_id": "0:1:70001:70001",
+            "active_conversation_name": "OldChat",
+            "msg_conv_id": "0:1:70001:70001",
+            "sidebar_active_conv_id": "0:1:70001:70001",
+            "sidebar_active_name": "OldChat",
+            "pane_sidebar_conflict": False,
+        }
+        # Even if document.title is generic "抖音" with no Fiber IDs, msg_count > 0 alone MUST NOT pass!
+        generic_no_fiber_state = {
+            "ok": True,
+            "title": "抖音",
+            "non_generic_title": "",
+            "has_list": True,
+            "msg_count": 12,
+            "has_input": True,
+            "active_conversation_id": "",
+            "active_conversation_name": "",
+        }
+
+        for probe_after in (old_chat_state, generic_no_fiber_state):
+            fake_t[0] = 100.0
+            cdp = _FakeCDP(
+                eval_side_effects=[
+                    old_chat_state,                                                        # initial probe_open_chat
+                    {"ok": True, "in_search_mode": False},                                 # exit search mode
+                    {"ok": True, "found": True, "x": 1.0, "y": 1.0, "name": "TargetChat", "conversation_id": "0:1:70001:70002"},
+                    probe_after,
+                    probe_after,
+                    probe_after,
+                    probe_after,
+                    probe_after,
+                ]
+            )
+            with mock.patch("douyin_bot.features.chat.inbox.time.sleep", return_value=None), \
+                 mock.patch("douyin_bot.features.chat.inbox.time.time", side_effect=_tick), \
+                 mock.patch("douyin_bot.runtime.diag.capture_failure_diag", return_value={"diag_screenshot": "/tmp/diag.jpg"}) as diag_mock:
+                res = dchat.ensure_conversation_open(cdp, "TargetChat")
+
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["error"], "chat_open_target_mismatch:TargetChat")
+            self.assertEqual(res["diag_screenshot"], "/tmp/diag.jpg")
+            diag_mock.assert_called_once()
+
+        # When NO chat pane (neither messages nor input) opens at all -> chat_open_timeout:<chat>
+        fake_t[0] = 100.0
+        empty_no_pane = {"ok": True, "title": "抖音", "has_list": False, "msg_count": 0, "has_input": False}
+        cdp_no_pane = _FakeCDP(
+            eval_side_effects=[
+                empty_no_pane,
+                {"ok": True, "in_search_mode": False},
+                {"ok": True, "found": True, "x": 150.0, "y": 162.0, "name": "TargetChat", "conversation_id": "0:1:70001:70002"},
+                empty_no_pane,
+                empty_no_pane,
+                empty_no_pane,
+                empty_no_pane,
+                empty_no_pane,
+            ]
+        )
+        with mock.patch("douyin_bot.features.chat.inbox.time.sleep", return_value=None), \
+             mock.patch("douyin_bot.features.chat.inbox.time.time", side_effect=_tick), \
+             mock.patch("douyin_bot.runtime.diag.capture_failure_diag", return_value={"diag_screenshot": "/tmp/to.jpg"}):
+            res_to = dchat.ensure_conversation_open(cdp_no_pane, "TargetChat")
+        self.assertFalse(res_to["ok"])
+        self.assertEqual(res_to["error"], "chat_open_timeout:TargetChat")
+
+    def test_ensure_conversation_open_waits_through_stale_messages_and_accepts_empty_chat(self):
+        """
+        1) Mid-transition stale msg_conv_id MUST NOT be accepted until right pane finishes switching.
+        2) Empty new chat (msg_count == 0, has_input == True) whose identity matches target MUST succeed.
+        """
+        # Case 1: Poll 1 has stale right-pane messages from OldChat even though title already updated -> keeps waiting;
+        # Poll 2 switches right-pane messages to TargetChat -> succeeds!
+        cdp_transition = _FakeCDP(
+            eval_side_effects=[
+                {"ok": True, "title": "OldChat", "has_list": True, "msg_count": 5, "has_input": True, "active_conversation_id": "0:1:70001:70001", "active_conversation_name": "OldChat"},
+                {"ok": True, "in_search_mode": False},
+                {"ok": True, "found": True, "x": 150.0, "y": 162.0, "name": "TargetChat", "conversation_id": "0:1:70001:70002"},
+                # Poll 1: stale messages from old chat!
+                {
+                    "ok": True, "title": "TargetChat", "non_generic_title": "TargetChat",
+                    "has_list": True, "msg_count": 5, "has_input": True,
+                    "active_conversation_id": "0:1:70001:70001", "msg_conv_id": "0:1:70001:70001",
+                    "sidebar_active_conv_id": "0:1:70001:70002", "sidebar_active_name": "TargetChat",
+                    "pane_sidebar_conflict": True,
+                },
+                # Poll 2: right-pane messages switched cleanly to TargetChat!
+                {
+                    "ok": True, "title": "抖音", "non_generic_title": "",
+                    "has_list": True, "msg_count": 3, "has_input": True,
+                    "active_conversation_id": "0:1:70001:70002", "msg_conv_id": "0:1:70001:70002",
+                    "sidebar_active_conv_id": "0:1:70001:70002", "sidebar_active_name": "TargetChat",
+                    "active_conversation_name": "TargetChat", "pane_sidebar_conflict": False,
+                },
+            ]
+        )
+        with mock.patch("douyin_bot.features.chat.inbox.time.sleep", return_value=None):
+            res1 = dchat.ensure_conversation_open(cdp_transition, "TargetChat")
+        self.assertTrue(res1["ok"])
+        self.assertEqual(res1["found_via"], "visible")
+        self.assertEqual(res1["conversation_id"], "0:1:70001:70002")
+        self.assertEqual(res1["verified_by"], "conversation_id")
+        probe_calls = [a for _k, f, a in cdp_transition.js_calls if f == "chat_probe.js" and a.get("action") == "probe_open_chat"]
+        self.assertEqual(len(probe_calls), 3)  # 1 initial + 2 post-click polls
+
+        # Case 2: Target chat is brand-new EMPTY conversation (msg_count == 0, has_input == True)
+        cdp_empty = _FakeCDP(
+            eval_side_effects=[
+                {"ok": True, "title": "抖音", "has_list": False, "msg_count": 0, "has_input": False},
+                {"ok": True, "in_search_mode": False},
+                {"ok": True, "found": True, "x": 150.0, "y": 220.0, "name": "NewEmptyPeer", "conversation_id": "0:1:70001:70003"},
+                {
+                    "ok": True, "title": "抖音", "non_generic_title": "",
+                    "has_list": True, "msg_count": 0, "has_input": True,
+                    "active_conversation_id": "0:1:70001:70003", "active_conversation_name": "NewEmptyPeer",
+                    "msg_conv_id": "", "sidebar_active_conv_id": "0:1:70001:70003", "sidebar_active_name": "NewEmptyPeer",
+                    "pane_sidebar_conflict": False,
+                },
+            ]
+        )
+        with mock.patch("douyin_bot.features.chat.inbox.time.sleep", return_value=None):
+            res2 = dchat.ensure_conversation_open(cdp_empty, "NewEmptyPeer")
+        self.assertTrue(res2["ok"])
+        self.assertFalse(res2["already_open"])
+        self.assertEqual(res2["found_via"], "visible")
+        self.assertEqual(res2["conversation_id"], "0:1:70001:70003")
+
+    def test_ensure_conversation_open_already_open_when_document_title_is_generic_douyin(self):
+        """`already_open` fast path MUST short-circuit when document.title == '抖音' but active identity matches target."""
+        cdp = _FakeCDP(
+            eval_side_effects=[
+                {
+                    "ok": True,
+                    "title": "抖音",
+                    "non_generic_title": "",
+                    "has_list": True,
+                    "msg_count": 4,
+                    "has_input": True,
+                    "active_conversation_id": "0:1:70001:70002",
+                    "active_conversation_name": "SamplePeer",
+                    "msg_conv_id": "0:1:70001:70002",
+                    "sidebar_active_conv_id": "0:1:70001:70002",
+                    "sidebar_active_name": "SamplePeer",
+                    "pane_sidebar_conflict": False,
+                }
+            ]
+        )
+        res = dchat.ensure_conversation_open(cdp, "SamplePeer")
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["already_open"])
+        self.assertEqual(res["found_via"], "already_open")
+        self.assertEqual(res["conversation_id"], "0:1:70001:70002")
+        # Zero clicks dispatched!
+        self.assertEqual(cdp.calls, [])
+
+    def test_ensure_conversation_open_duplicate_names_fail_closed_and_disambiguate_with_id(self):
+        """Duplicate same-name visible conversations fail closed without conversation_id, and succeed with conversation_id."""
+        # Case A: Without conversation_id -> fail-closed with chat_ambiguous_name:<chat>, zero clicks!
+        cdp_ambig = _FakeCDP(
+            eval_side_effects=[
+                {"ok": True, "title": "抖音", "has_list": False, "msg_count": 0, "has_input": False},
+                {"ok": True, "in_search_mode": False},
+                {"ok": True, "found": False, "ambiguous": True, "count": 2, "name": "DupPeer", "conversation_ids": ["0:1:70001:70101", "0:1:70001:70102"]},
+            ]
+        )
+        with mock.patch("douyin_bot.runtime.diag.capture_failure_diag", return_value={"diag_screenshot": "/tmp/ambig.jpg"}) as diag_mock:
+            res_ambig = dchat.ensure_conversation_open(cdp_ambig, "DupPeer")
+        self.assertFalse(res_ambig["ok"])
+        self.assertTrue(res_ambig["ambiguous"])
+        self.assertEqual(res_ambig["error"], "chat_ambiguous_name:DupPeer")
+        self.assertEqual(res_ambig["count"], 2)
+        self.assertEqual(res_ambig["conversation_ids"], ["0:1:70001:70101", "0:1:70001:70102"])
+        self.assertEqual(cdp_ambig.calls, [])  # NEVER blindly clicked!
+        diag_mock.assert_called_once()
+
+        # Case B: One duplicate happens to be open already (active_name_duplicate_count=2) without conversation_id -> still fails closed!
+        cdp_ambig_open = _FakeCDP(
+            eval_side_effects=[
+                {
+                    "ok": True, "title": "DupPeer", "has_list": True, "msg_count": 2, "has_input": True,
+                    "active_conversation_id": "0:1:70001:70101", "active_conversation_name": "DupPeer",
+                    "active_name_duplicate_count": 2,
+                },
+                {"ok": True, "in_search_mode": False},
+                {"ok": True, "found": False, "ambiguous": True, "count": 2, "name": "DupPeer", "conversation_ids": ["0:1:70001:70101", "0:1:70001:70102"]},
+            ]
+        )
+        with mock.patch("douyin_bot.runtime.diag.capture_failure_diag", return_value={}):
+            res_open_ambig = dchat.ensure_conversation_open(cdp_ambig_open, "DupPeer")
+        self.assertFalse(res_open_ambig["ok"])
+        self.assertEqual(res_open_ambig["error"], "chat_ambiguous_name:DupPeer")
+        self.assertEqual(cdp_ambig_open.calls, [])
+
+        # Case C: With explicit conversation_id -> switches away from 70101 and verifies exact 70102!
+        cdp_disambig = _FakeCDP(
+            eval_side_effects=[
+                {
+                    "ok": True, "title": "DupPeer", "has_list": True, "msg_count": 2, "has_input": True,
+                    "active_conversation_id": "0:1:70001:70101", "active_conversation_name": "DupPeer",
+                    "active_name_duplicate_count": 2,
+                },
+                {"ok": True, "in_search_mode": False},
+                {"ok": True, "found": True, "matched_by": "conversation_id", "x": 150.0, "y": 372.0, "name": "DupPeer", "conversation_id": "0:1:70001:70102"},
+                {
+                    "ok": True, "title": "DupPeer", "has_list": True, "msg_count": 1, "has_input": True,
+                    "active_conversation_id": "0:1:70001:70102", "msg_conv_id": "0:1:70001:70102",
+                    "sidebar_active_conv_id": "0:1:70001:70102", "active_conversation_name": "DupPeer",
+                    "pane_sidebar_conflict": False,
+                },
+            ]
+        )
+        with mock.patch("douyin_bot.features.chat.inbox.time.sleep", return_value=None):
+            res_ok = dchat.ensure_conversation_open(cdp_disambig, "DupPeer", conversation_id="0:1:70001:70102")
+        self.assertTrue(res_ok["ok"])
+        self.assertFalse(res_ok["already_open"])
+        self.assertEqual(res_ok["conversation_id"], "0:1:70001:70102")
+        self.assertEqual(res_ok["verified_by"], "conversation_id")
+
+    def test_chat_write_and_read_workflows_fail_closed_without_touching_composer_on_switch_mismatch(self):
+        """
+        Confirm send_chat_message, run_chat_react, run_chat_recall, and run_read_chat ALL fail-closed
+        with EXIT_FAILED_DEFINITE (4) when ensure_conversation_open rejects a switch mismatch —
+        never touching the composer, never right-clicking, never reading wrong chat, and never writing CONFIRMED.
+        """
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            db_path = td_path / "state.db"
+            env_path = td_path / "send.env"
+            _init_temp_state_db(db_path)
+            runtime_ledger.init_schema(db_path)
+            env_path.write_text("DOUYIN_BOT_ALLOW_SEND=1\nSEESTARS_ALLOW_SEND=1\n", encoding="utf-8")
+            con = sqlite3.connect(str(db_path))
+            try:
+                con.execute("INSERT OR IGNORE INTO allowed_chats(chat_name, note) VALUES(?, 'test')", ("TargetChat",))
+                con.commit()
+            finally:
+                con.close()
+
+            fake_health = {"logged_in": True, "captcha_detected": False, "url": "https://www.douyin.com/chat", "title": "OldChat"}
+            mismatch_res = {
+                "ok": False,
+                "error": "chat_open_target_mismatch:TargetChat",
+                "active_conversation_name": "OldChat",
+                "diag_screenshot": "/tmp/mismatch.jpg",
+            }
+
+            # 1) send_chat_message
+            cdp_send = _FakeCDP()
+            with mock.patch("douyin_bot.runtime.guards.evaluate_write_safety_guards", return_value={"ok": True, "blocked_by": []}), \
+                 mock.patch("douyin_bot.runtime.diag.capture_failure_diag", return_value={}):
+                out_s, code_s = dchat.send_chat_message(
+                    "TargetChat",
+                    text="严禁发错人",
+                    send=True,
+                    task_id="t_i14_send",
+                    db_path=db_path,
+                    send_env_file=env_path,
+                    connect_chat_fn=lambda **_kw: (cdp_send, {"created": False}),
+                    health_check_fn=lambda _c: fake_health,
+                    ensure_open_fn=lambda _c, _name: mismatch_res,
+                )
+            self.assertEqual(code_s, EXIT_FAILED_DEFINITE)
+            self.assertFalse(out_s["ok"])
+            self.assertFalse(out_s["sent"])
+            self.assertEqual(out_s["error"], "chat_open_target_mismatch:TargetChat")
+            self.assertEqual(cdp_send.calls, [])
+            self.assertEqual(cdp_send.js_calls, [])
+            self.assertIsNone(runtime_ledger.get_action("t_i14_send", "TargetChat", "chat_send", db_path=db_path))
+
+            # 2) run_chat_react
+            cdp_react = _FakeCDP()
+            with mock.patch("douyin_bot.runtime.guards.evaluate_write_safety_guards", return_value={"ok": True, "blocked_by": []}):
+                out_r, code_r = dchat.run_chat_react(
+                    "TargetChat",
+                    target_query="last_other",
+                    emoji_query="赞",
+                    send=True,
+                    task_id="t_i14_react",
+                    db_path=db_path,
+                    send_env_file=env_path,
+                    connect_chat_fn=lambda **_kw: (cdp_react, {"created": False}),
+                    health_check_fn=lambda _c: fake_health,
+                    ensure_open_fn=lambda _c, _name: mismatch_res,
+                )
+            self.assertEqual(code_r, EXIT_FAILED_DEFINITE)
+            self.assertFalse(out_r["ok"])
+            self.assertEqual(out_r["error"], "chat_open_target_mismatch:TargetChat")
+            self.assertEqual(cdp_react.calls, [])
+            self.assertIsNone(runtime_ledger.get_action("t_i14_react", "TargetChat:last_other:赞", "chat_react", db_path=db_path))
+
+            # 3) run_chat_recall
+            cdp_recall = _FakeCDP()
+            with mock.patch("douyin_bot.runtime.guards.evaluate_write_safety_guards", return_value={"ok": True, "blocked_by": []}):
+                out_rc, code_rc = dchat.run_chat_recall(
+                    "TargetChat",
+                    target_query="last_me",
+                    send=True,
+                    task_id="t_i14_recall",
+                    db_path=db_path,
+                    send_env_file=env_path,
+                    connect_chat_fn=lambda **_kw: (cdp_recall, {"created": False}),
+                    health_check_fn=lambda _c: fake_health,
+                    ensure_open_fn=lambda _c, _name: mismatch_res,
+                )
+            self.assertEqual(code_rc, EXIT_FAILED_DEFINITE)
+            self.assertFalse(out_rc["ok"])
+            self.assertEqual(out_rc["error"], "chat_open_target_mismatch:TargetChat")
+            self.assertEqual(cdp_recall.calls, [])
+            self.assertIsNone(runtime_ledger.get_action("t_i14_recall", "TargetChat:last_me", "chat_recall", db_path=db_path))
+
+            # 4) run_read_chat
+            cdp_read = _FakeCDP()
+            out_rd, code_rd = dchat.run_read_chat(
+                "TargetChat",
+                db_path=db_path,
+                connect_chat_fn=lambda **_kw: (cdp_read, {"created": False}),
+                health_check_fn=lambda _c: fake_health,
+                ensure_open_fn=lambda _c, _name: mismatch_res,
+            )
+            self.assertEqual(code_rd, EXIT_FAILED_DEFINITE)
+            self.assertFalse(out_rd["ok"])
+            self.assertEqual(out_rd["error"], "chat_open_target_mismatch:TargetChat")
+            self.assertEqual(cdp_read.js_calls, [])
+
+            # 5) send_chat_message with --audit-retry on UNKNOWN_NEED_AUDIT MUST NOT release row when chat switch fails!
+            runtime_ledger.claim("t_i14_audit", "TargetChat", "chat_send", db_path=db_path)
+            runtime_ledger.mark("t_i14_audit", "TargetChat", "chat_send", runtime_ledger.STATUS_UNKNOWN_NEED_AUDIT, detail="prior_timeout", db_path=db_path)
+            cdp_audit = _FakeCDP()
+            with mock.patch("douyin_bot.runtime.guards.evaluate_write_safety_guards", return_value={"ok": True, "blocked_by": []}):
+                out_au, code_au = dchat.send_chat_message(
+                    "TargetChat",
+                    text="重试审计消息",
+                    send=True,
+                    task_id="t_i14_audit",
+                    audit_retry=True,
+                    db_path=db_path,
+                    send_env_file=env_path,
+                    connect_chat_fn=lambda **_kw: (cdp_audit, {"created": False}),
+                    health_check_fn=lambda _c: fake_health,
+                    ensure_open_fn=lambda _c, _name: mismatch_res,
+                )
+            self.assertEqual(code_au, EXIT_FAILED_DEFINITE)
+            self.assertFalse(out_au["ok"])
+            self.assertEqual(out_au["error"], "chat_open_target_mismatch:TargetChat")
+            self.assertEqual(cdp_audit.calls, [])
+            row_au = runtime_ledger.get_action("t_i14_audit", "TargetChat", "chat_send", db_path=db_path)
+            self.assertEqual(row_au["status"], runtime_ledger.STATUS_UNKNOWN_NEED_AUDIT)
+
+
 if __name__ == "__main__":
     unittest.main()

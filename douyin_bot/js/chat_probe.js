@@ -1,7 +1,7 @@
 (function(args) {
   "use strict";
   const opts = (args && typeof args === "object") ? args : {};
-  const action = String(opts.action || "inbox"); // "inbox" | "messages" | "snapshot_baseline" | "search_mode" | "scroller"
+  const action = String(opts.action || "inbox"); // "inbox" | "messages" | "snapshot_baseline" | "search_mode" | "scroller" | "find_visible_conversation" | "probe_open_chat"
   const vw = Math.max(1, Number(window.innerWidth) || 0);
   const vh = Math.max(1, Number(window.innerHeight) || 0);
 
@@ -71,7 +71,7 @@
       if (!p || typeof p !== "object") continue;
       const c = safeGet(p, "conversation") || (safeGet(p, "data") && safeGet(safeGet(p, "data"), "conversation"));
       if (!c || typeof c !== "object") continue;
-      const id = safeStr(safeGet(c, "id") || safeGet(c, "shortId"), 120);
+      const id = safeStr(safeGet(c, "id") || safeGet(c, "conversationId") || safeGet(c, "shortId"), 120);
       const bizType = safeGet(c, "bizType");
       const convType = safeGet(c, "type");
       const unreadCount = safeGet(c, "unreadCount");
@@ -83,8 +83,9 @@
       return {
         id: id,
         short_id: safeStr(safeGet(c, "shortId"), 40),
-        name: safeStr(coreInfo ? safeGet(coreInfo, "name") : safeGet(c, "name"), 80),
+        name: safeStr((coreInfo && safeGet(coreInfo, "name")) || safeGet(c, "name"), 80),
         biz_type: typeof bizType === "number" ? bizType : null,
+        conv_type: typeof convType === "number" ? convType : null,
         is_group: (bizType === 2) || (convType === 2) || (safeGet(c, "isGroup") === true),
         unread_count: typeof unreadCount === "number" ? unreadCount : null,
         badge_count: typeof safeGet(c, "badgeCount") === "number" ? safeGet(c, "badgeCount") : null,
@@ -154,10 +155,15 @@
       const serverStatus = safeGet(m, "serverStatus");
       const sender = safeStr(safeGet(m, "sender") || safeGet(m, "senderId"), 64);
       const senderNick = pickNick(safeGet(m, "senderInfo")) || pickNick(safeGet(p, "senderInfo")) || pickNick(safeGet(p, "userInfo")) || safeStr(safeGet(m, "senderName"), 60);
+      const msgConvId = safeStr(
+        safeGet(m, "conversationId") || safeGet(m, "conversation_id") || (convObj && (safeGet(convObj, "id") || safeGet(convObj, "conversationId"))) || "",
+        120
+      );
       if (sender && senderNick) putMember(sender, senderNick);
       foundMsg = {
         server_id: serverId,
         client_id: clientId,
+        conversation_id: msgConvId,
         msg_type: typeof msgType === "number" ? msgType : null,
         is_from_me: typeof rawIsFromMe === "boolean" ? rawIsFromMe : null,
         sender_id: sender,
@@ -187,6 +193,452 @@
     }
     return foundMsg;
   };
+
+  const timeRe = /(刚刚|\d+秒前|\d+分钟前|\d+小时前|\d+天前|\d{2}:\d{2}|昨天(\s*\d{2}:\d{2})?|前天(\s*\d{2}:\d{2})?|\d{2}-\d{2})/;
+
+  const isGenericChatTitle = (t) => {
+    const s = safeStr(t, 120);
+    if (!s) return true;
+    const low = s.toLowerCase();
+    if (s === "抖音" || s === "抖音聊天" || s === "消息" || s === "私信") return true;
+    if (low === "douyin" || low === "douyin.com/chat" || low.includes("douyin.com/chat")) return true;
+    if (/^抖音\s*[-–—|]/.test(s)) return true;
+    return false;
+  };
+
+  const rectCenter = (r) => {
+    const rx = (r && r.x !== undefined) ? Number(r.x) : Number((r && r.left) || 0);
+    const ry = (r && r.y !== undefined) ? Number(r.y) : Number((r && r.top) || 0);
+    return {
+      x: Math.round((rx + Number((r && r.width) || 0) / 2) * 10) / 10,
+      y: Math.round((ry + Number((r && r.height) || 0) / 2) * 10) / 10
+    };
+  };
+
+  const extractDomBadges = (root) => {
+    // Strictly separate real unread badge from 🔥 streak (heat_days)
+    let heatDays = null;
+    let heatRaw = "";
+    const streakEl = root && typeof root.querySelector === "function"
+      ? root.querySelector('[class*="Streak"][class*="Text"], [class*="streakContainer"], [class*="Streak"]')
+      : null;
+    if (streakEl && isVisible(streakEl, 4, 4)) {
+      heatRaw = safeStr(streakEl.innerText || streakEl.textContent, 20);
+      const m = heatRaw.match(/\d+/);
+      if (m) heatDays = parseInt(m[0], 10);
+    }
+    let unread = "";
+    const badgeNodes = querySafe(root, '.semi-badge-count, [class*="unreadCount"] .semi-badge-count, [class*="unreadCount"], [class*="UnreadCount"]');
+    for (const b of badgeNodes) {
+      if (!isVisible(b, 6, 6)) continue;
+      if (b.closest && b.closest('[class*="streakContainer"], [class*="Streak"]')) continue;
+      const txt = safeStr(b.innerText || b.textContent, 10);
+      if (/^[1-9]\d{0,2}\+?$|^99\+$/.test(txt)) {
+        unread = txt;
+        break;
+      }
+    }
+    const mutedDot = root && typeof root.querySelector === "function"
+      ? root.querySelector('[class*="mutedUnread"], [class*="MutedUnread"]')
+      : null;
+    const mutedUnread = Boolean(mutedDot && isVisible(mutedDot, 4, 4));
+    const failIcon = root && typeof root.querySelector === "function"
+      ? root.querySelector('[class*="failIcon"], [class*="FailIcon"]')
+      : null;
+    const hasFailIcon = Boolean(failIcon && isVisible(failIcon, 6, 6));
+    return { unread: unread, muted_unread: mutedUnread, heat_days: heatDays, heat_raw: heatRaw, has_fail_icon: hasFailIcon };
+  };
+
+  const extractCardLines = (root, badges) => {
+    const rawLines = String((root && (root.innerText || root.textContent)) || "")
+      .split("\n")
+      .map(s => s.trim())
+      .filter(Boolean);
+    const filteredLines = [];
+    let skipHeat = false;
+    let skipUnread = false;
+    for (const ln of rawLines) {
+      if (!skipHeat && badges && badges.heat_days !== null && (ln === String(badges.heat_days) || (badges.heat_raw && ln === badges.heat_raw))) {
+        skipHeat = true;
+        continue;
+      }
+      if (!skipUnread && badges && badges.unread && ln === badges.unread) {
+        skipUnread = true;
+        continue;
+      }
+      filteredLines.push(ln);
+    }
+    let primaryTitle = filteredLines.length ? filteredLines[0] : (rawLines[0] || "");
+    if (filteredLines.length && timeRe.test(filteredLines[0]) && rawLines.length && !timeRe.test(rawLines[0])) {
+      primaryTitle = rawLines[0];
+    }
+    return { rawLines: rawLines, filteredLines: filteredLines, primaryTitle: safeStr(primaryTitle, 80) };
+  };
+
+  const isActiveConversationItem = (el) => {
+    if (!el) return false;
+    const hasActiveMarker = (node) => {
+      if (!node) return false;
+      const cls = typeof node.className === "string" ? node.className : "";
+      if (/curConversation/i.test(cls)) return true;
+      if (typeof node.getAttribute === "function") {
+        if (
+          node.getAttribute("aria-selected") === "true" ||
+          node.getAttribute("aria-current") === "true" ||
+          node.getAttribute("data-active") === "true"
+        ) {
+          return true;
+        }
+      }
+      return false;
+    };
+    if (hasActiveMarker(el)) return true;
+    if (el.parentElement && hasActiveMarker(el.parentElement)) {
+      const siblings = querySafe(el.parentElement, '[data-e2e="conversation-item"]');
+      if (siblings.length <= 1) return true;
+    }
+    if (typeof el.querySelector === "function") {
+      try {
+        if (el.querySelector('[class*="curConversation"], [aria-selected="true"]')) return true;
+      } catch (_) {}
+    }
+    return false;
+  };
+
+  const readMessageConversationIdentity = (el) => {
+    let f = getReactFiber(el);
+    let convId = "";
+    let convName = "";
+    for (let d = 0; d < 25 && f; d++, f = f.return) {
+      const p = safeGet(f, "memoizedProps");
+      if (!p || typeof p !== "object") continue;
+      if (!convId) {
+        const m = safeGet(p, "message") || safeGet(p, "msg");
+        if (m && typeof m === "object") {
+          const mid = safeStr(safeGet(m, "conversationId") || safeGet(m, "conversation_id") || "", 120);
+          if (mid) convId = mid;
+        }
+      }
+      const convObj = safeGet(p, "conversation")
+        || (safeGet(p, "messageConfig") && safeGet(safeGet(p, "messageConfig"), "conversation"));
+      if (convObj && typeof convObj === "object") {
+        if (!convId) {
+          const cid = safeStr(safeGet(convObj, "id") || safeGet(convObj, "conversationId") || "", 120);
+          if (cid) convId = cid;
+        }
+        if (!convName) {
+          const ci = safeGet(convObj, "coreInfo");
+          const cn = safeStr((ci && safeGet(ci, "name")) || safeGet(convObj, "name") || "", 80);
+          if (cn) convName = cn;
+        }
+      }
+      if (convId && convName) break;
+    }
+    return { conversation_id: convId, conversation_name: convName };
+  };
+
+  if (action === "find_visible_conversation") {
+    const target = safeStr(opts.target || opts.chat_name || "", 120);
+    const wantConvId = safeStr(opts.conversation_id || "", 120);
+    if (!target && !wantConvId) {
+      return { ok: true, found: false, ambiguous: false, reason: "empty_target" };
+    }
+    const isConvVis = (el) => {
+      if (!isVisible(el, 10, 10)) return false;
+      const r = el.getBoundingClientRect();
+      return r.top >= 30 && r.bottom <= vh - 4;
+    };
+
+    // 1. Primary: native [data-e2e="conversation-item"] anchor.
+    // Match ONLY via Fiber conversation.id / conversation.coreInfo.name OR primary title line (lines[0]).
+    // NEVER scan arbitrary descendant div/span/p nodes (prevents last-message preview text misclicks!).
+    const allConvItems = querySafe(document, '[data-e2e="conversation-item"]');
+    const visConvItems = allConvItems.filter(isConvVis);
+
+    if (visConvItems.length > 0) {
+      const idMatches = [];
+      const nameMatches = [];
+
+      for (const item of visConvItems) {
+        const fiber = readConversationFiber(item);
+        const badges = extractDomBadges(item);
+        const card = extractCardLines(item, badges);
+        const convId = (fiber && fiber.id) ? fiber.id : "";
+        const fiberName = (fiber && fiber.name) ? fiber.name : "";
+        const domTitle = card.primaryTitle;
+        const displayName = fiberName || domTitle;
+        const pt = rectCenter(item.getBoundingClientRect());
+        const rec = {
+          x: pt.x,
+          y: pt.y,
+          name: displayName,
+          dom_title: domTitle,
+          fiber_name: fiberName,
+          conversation_id: convId,
+          is_group: fiber ? fiber.is_group : null,
+          is_active: isActiveConversationItem(item)
+        };
+
+        if (wantConvId && convId && convId === wantConvId) {
+          idMatches.push(rec);
+        }
+        if (target && ((fiberName && fiberName === target) || (domTitle && domTitle === target))) {
+          if (!wantConvId || !convId || convId === wantConvId) {
+            nameMatches.push(rec);
+          }
+        }
+      }
+
+      if (wantConvId) {
+        if (idMatches.length === 1) {
+          return Object.assign({ ok: true, found: true, ambiguous: false, matched_by: "conversation_id" }, idMatches[0]);
+        }
+        if (idMatches.length > 1) {
+          return {
+            ok: true,
+            found: false,
+            ambiguous: true,
+            count: idMatches.length,
+            name: target || idMatches[0].name,
+            conversation_ids: idMatches.map(m => m.conversation_id).filter(Boolean)
+          };
+        }
+        return { ok: true, found: false, ambiguous: false, reason: "conversation_id_not_visible" };
+      }
+
+      if (nameMatches.length === 1) {
+        const m = nameMatches[0];
+        const matchedBy = (m.fiber_name && m.fiber_name === target) ? "fiber_name" : "dom_title";
+        return Object.assign({ ok: true, found: true, ambiguous: false, matched_by: matchedBy }, m);
+      }
+      if (nameMatches.length > 1) {
+        return {
+          ok: true,
+          found: false,
+          ambiguous: true,
+          count: nameMatches.length,
+          name: target,
+          conversation_ids: nameMatches.map(m => m.conversation_id).filter(Boolean)
+        };
+      }
+      // Visible [data-e2e="conversation-item"] cards exist and none matched -> NEVER fall through to generic DOM scan!
+      return { ok: true, found: false, ambiguous: false, reason: "not_in_visible_items" };
+    }
+
+    // 2. Tightened fallback ONLY when zero visible [data-e2e="conversation-item"] exist
+    // (e.g., /chat search results popover where conversation-item list is hidden 0x0).
+    if (!target) {
+      return { ok: true, found: false, ambiguous: false, reason: "no_visible_conv_items" };
+    }
+    const previewClassRe = /(?:preview|snippet|lastMsg|lastMessage|subTitle|subtitle|desc|summary|time|msgContent|messageText)/i;
+    const sectionHeaderRe = /^(联系人|好友|群聊|聊天记录|综合|用户|更多|搜索结果)$/;
+    const rawEls = querySafe(document, "div,span,p,li").filter(e => {
+      if (!isConvVis(e)) return false;
+      if (e.closest && e.closest('[data-e2e="conversation-item"], [data-e2e="msg-item-content"], [data-e2e="msg-input"], input, textarea, [contenteditable="true"], [role="searchbox"]')) {
+        return false;
+      }
+      if (e.children && e.children.length > 2) return false;
+      const cls = typeof e.className === "string" ? e.className : "";
+      if (previewClassRe.test(cls)) return false;
+      const r = e.getBoundingClientRect();
+      if (r.left >= vw * 0.42 || r.height > 48) return false;
+      return safeStr(e.innerText || e.textContent, 120) === target;
+    });
+
+    const rowMap = new Map();
+    for (const el of rawEls) {
+      let row = el;
+      let cur = el.parentElement;
+      for (let d = 0; d < 5 && cur && cur !== document.body; d++, cur = cur.parentElement) {
+        if (!isConvVis(cur)) break;
+        const cr = cur.getBoundingClientRect();
+        if (cr.left < vw * 0.42 && cr.width >= 100 && cr.width <= vw * 0.45 && cr.height >= 36 && cr.height <= 110) {
+          const curFirst = String(cur.innerText || cur.textContent || "").split("\n").map(s => s.trim()).filter(Boolean)[0] || "";
+          if (sectionHeaderRe.test(curFirst)) break;
+          row = cur;
+        }
+      }
+      const rowLines = String(row.innerText || row.textContent || "").split("\n").map(s => s.trim()).filter(Boolean);
+      if (rowLines.length && rowLines[0] !== target) continue;
+      const rr = row.getBoundingClientRect();
+      const rowKey = Math.round(rr.top / 20);
+      if (!rowMap.has(rowKey)) {
+        const fiber = readConversationFiber(row) || readConversationFiber(el);
+        const convId = (fiber && fiber.id) ? fiber.id : "";
+        if (wantConvId && convId !== wantConvId) continue;
+        const pt = rectCenter(rr);
+        rowMap.set(rowKey, {
+          x: pt.x,
+          y: pt.y,
+          name: (fiber && fiber.name) || target,
+          conversation_id: convId,
+          is_group: fiber ? fiber.is_group : null,
+          is_active: isActiveConversationItem(row)
+        });
+      }
+    }
+
+    const fbMatches = Array.from(rowMap.values());
+    if (fbMatches.length === 1) {
+      return Object.assign({ ok: true, found: true, ambiguous: false, matched_by: "search_fallback" }, fbMatches[0]);
+    }
+    if (fbMatches.length > 1) {
+      return {
+        ok: true,
+        found: false,
+        ambiguous: true,
+        count: fbMatches.length,
+        name: target,
+        conversation_ids: fbMatches.map(m => m.conversation_id).filter(Boolean)
+      };
+    }
+    return { ok: true, found: false, ambiguous: false, reason: "not_found" };
+  }
+
+  if (action === "probe_open_chat") {
+    const rawTitle = safeStr(document.title, 120);
+    const nonGenericTitle = isGenericChatTitle(rawTitle) ? "" : rawTitle;
+
+    // 1. Right-pane message bubbles ([data-e2e="msg-item-content"]) + Fiber message.conversationId
+    const msgNodes = querySafe(document, '[data-e2e="msg-item-content"]');
+    const msgCount = msgNodes.length;
+    let msgConvId = "";
+    let msgConvName = "";
+    if (msgNodes.length > 0) {
+      const sampleIdxs = [0];
+      if (msgNodes.length > 1) sampleIdxs.push(msgNodes.length - 1);
+      if (msgNodes.length > 2) sampleIdxs.push(1);
+      for (const idx of sampleIdxs) {
+        const mi = readMessageConversationIdentity(msgNodes[idx]);
+        if (!msgConvId && mi.conversation_id) msgConvId = mi.conversation_id;
+        if (!msgConvName && mi.conversation_name) msgConvName = mi.conversation_name;
+        if (msgConvId && msgConvName) break;
+      }
+    }
+
+    // 2. Right-pane composer input ([data-e2e="msg-input"]) + optional ancestor Fiber
+    const msgInput = typeof document.querySelector === "function" ? document.querySelector('[data-e2e="msg-input"]') : null;
+    let hasInput = false;
+    let inputConvId = "";
+    let inputConvName = "";
+    if (msgInput) {
+      hasInput = isVisible(msgInput, 80, 20);
+      const inFiber = readConversationFiber(msgInput);
+      if (inFiber) {
+        inputConvId = inFiber.id || "";
+        inputConvName = inFiber.name || "";
+      }
+    }
+
+    // 3. Left-sidebar active/selected conversation item (curConversation / aria-selected="true")
+    const convItems = querySafe(document, '[data-e2e="conversation-item"]');
+    const activeItems = convItems.filter(isActiveConversationItem);
+    const activeItem = activeItems.find(el => isVisible(el, 10, 10)) || activeItems[0] || null;
+    let sidebarActiveConvId = "";
+    let sidebarActiveFiberName = "";
+    let sidebarActiveDomTitle = "";
+    if (activeItem) {
+      const sf = readConversationFiber(activeItem);
+      const sb = extractDomBadges(activeItem);
+      const sc = extractCardLines(activeItem, sb);
+      sidebarActiveConvId = (sf && sf.id) ? sf.id : "";
+      sidebarActiveFiberName = (sf && sf.name) ? sf.name : "";
+      sidebarActiveDomTitle = sc.primaryTitle || "";
+    }
+    const sidebarActiveName = sidebarActiveFiberName || sidebarActiveDomTitle;
+
+    // 4. Right-pane chat header title (if visible and non-empty)
+    let headerTitle = "";
+    let headerConvId = "";
+    const uiNoiseRe = /^(消息|私信|搜索|取消|设置|举报|更多|群公告|群成员|群聊信息|聊天信息|发送|表情|图片|语音|视频|抖音)$/;
+    const headerCands = querySafe(
+      document,
+      '[data-e2e="chat-header"], [data-e2e="conversation-title"], [data-e2e="chat-title"], ' +
+      '#chat-main header, [class*="chatHeader"], [class*="ChatHeader"], ' +
+      '[class*="conversationHeader"], [class*="ConversationHeader"], ' +
+      '[class*="chatTitle"], [class*="ChatTitle"], [class*="headerTitle"], [class*="HeaderTitle"]'
+    );
+    for (const hc of headerCands) {
+      if (!isVisible(hc, 8, 10)) continue;
+      if (hc.closest && hc.closest('[data-e2e="conversation-item"], [data-e2e="msg-item-content"], [data-e2e="msg-input"], #douyin-header')) {
+        continue;
+      }
+      const hr = hc.getBoundingClientRect();
+      if (hr.left < vw * 0.18 || hr.top > vh * 0.24 || hr.height > 100) continue;
+      const hLines = String(hc.innerText || hc.textContent || "").split("\n").map(s => s.trim()).filter(Boolean);
+      const candLine = hLines.find(ln => ln && ln.length <= 80 && !uiNoiseRe.test(ln) && !isGenericChatTitle(ln)) || "";
+      if (candLine) {
+        headerTitle = safeStr(candLine, 80);
+        const hf = readConversationFiber(hc);
+        if (hf && hf.id) headerConvId = hf.id;
+        break;
+      }
+    }
+
+    // Detect mid-transition conflict: right-pane rendered messages still belong to a different
+    // conversation than the newly highlighted left-sidebar item!
+    const paneSidebarConflict = Boolean(
+      msgCount > 0 && msgConvId && sidebarActiveConvId && msgConvId !== sidebarActiveConvId
+    );
+
+    // Graded active conversation ID:
+    // right-pane message Fiber > right-pane input/header Fiber > active sidebar Fiber
+    const activeConvId = msgConvId || inputConvId || headerConvId || sidebarActiveConvId || "";
+
+    // Graded active conversation name candidates (omit sidebar name during pane/sidebar conflict)
+    const activeConvNames = [];
+    const pushName = (v) => {
+      const s = safeStr(v, 80);
+      if (s && !activeConvNames.includes(s)) {
+        activeConvNames.push(s);
+      }
+    };
+    if (!paneSidebarConflict) {
+      pushName(sidebarActiveFiberName);
+      pushName(sidebarActiveDomTitle);
+    }
+    pushName(msgConvName);
+    pushName(inputConvName);
+    pushName(headerTitle);
+    pushName(nonGenericTitle);
+
+    const activeConvName = activeConvNames.length ? activeConvNames[0] : "";
+
+    // Count visible sidebar items sharing activeConvName (prevents already_open short-circuit on duplicate names)
+    let activeNameDupCount = 0;
+    if (activeConvName && convItems.length > 1) {
+      for (const item of convItems) {
+        if (!isVisible(item, 10, 10)) continue;
+        const sf = readConversationFiber(item);
+        const sb = extractDomBadges(item);
+        const sc = extractCardLines(item, sb);
+        const fn = (sf && sf.name) ? sf.name : "";
+        const dt = sc.primaryTitle || "";
+        if ((fn && fn === activeConvName) || (dt && dt === activeConvName)) {
+          activeNameDupCount++;
+        }
+      }
+    }
+
+    return {
+      ok: true,
+      title: rawTitle,
+      non_generic_title: nonGenericTitle,
+      has_list: Boolean(msgCount > 0 || hasInput),
+      msg_count: msgCount,
+      has_input: hasInput,
+      active_conversation_id: activeConvId,
+      active_conversation_name: activeConvName,
+      active_conversation_names: activeConvNames,
+      active_name_duplicate_count: activeNameDupCount,
+      msg_conv_id: msgConvId,
+      input_conv_id: inputConvId,
+      sidebar_active_conv_id: sidebarActiveConvId,
+      sidebar_active_name: sidebarActiveName,
+      header_title: headerTitle,
+      pane_sidebar_conflict: paneSidebarConflict
+    };
+  }
 
   if (action === "search_mode") {
     // Sticky search mode detection WITHOUT hardlocking CSS Modules classes
@@ -270,35 +722,6 @@
   if (action === "inbox") {
     const limit = Math.max(1, Math.min(50, Number(opts.limit) || 15));
     const noiseRe = /^(保存登录信息|批量管理|日期筛选|消息|友情链接|站点地图|下载抖音|抖音电商|电子营业执照|京ICP|｜)/;
-    const timeRe = /(刚刚|\d+秒前|\d+分钟前|\d+小时前|\d+天前|\d{2}:\d{2}|昨天(\s*\d{2}:\d{2})?|前天(\s*\d{2}:\d{2})?|\d{2}-\d{2})/;
-
-    const extractDomBadges = (root) => {
-      // Strictly separate real unread badge from 🔥 streak (heat_days)
-      let heatDays = null;
-      let heatRaw = "";
-      const streakEl = root.querySelector('[class*="Streak"][class*="Text"], [class*="streakContainer"], [class*="Streak"]');
-      if (streakEl && isVisible(streakEl, 4, 4)) {
-        heatRaw = safeStr(streakEl.innerText || streakEl.textContent, 20);
-        const m = heatRaw.match(/\d+/);
-        if (m) heatDays = parseInt(m[0], 10);
-      }
-      let unread = "";
-      const badgeNodes = querySafe(root, '.semi-badge-count, [class*="unreadCount"] .semi-badge-count, [class*="unreadCount"], [class*="UnreadCount"]');
-      for (const b of badgeNodes) {
-        if (!isVisible(b, 6, 6)) continue;
-        if (b.closest && b.closest('[class*="streakContainer"], [class*="Streak"]')) continue;
-        const txt = safeStr(b.innerText || b.textContent, 10);
-        if (/^[1-9]\d{0,2}\+?$|^99\+$/.test(txt)) {
-          unread = txt;
-          break;
-        }
-      }
-      const mutedDot = root.querySelector('[class*="mutedUnread"], [class*="MutedUnread"]');
-      const mutedUnread = Boolean(mutedDot && isVisible(mutedDot, 4, 4));
-      const failIcon = root.querySelector('[class*="failIcon"], [class*="FailIcon"]');
-      const hasFailIcon = Boolean(failIcon && isVisible(failIcon, 6, 6));
-      return { unread: unread, muted_unread: mutedUnread, heat_days: heatDays, heat_raw: heatRaw, has_fail_icon: hasFailIcon };
-    };
 
     const convItems = querySafe(document, '[data-e2e="conversation-item"]')
       .filter(el => {
@@ -315,23 +738,10 @@
       for (const el of convItems.slice(0, limit)) {
         const fiber = readConversationFiber(el);
         const badges = extractDomBadges(el);
-        const rawLines = String(el.innerText || el.textContent || "").split("\n").map(s => s.trim()).filter(Boolean);
-        const filteredLines = [];
-        let skipHeat = false;
-        let skipUnread = false;
-        for (const ln of rawLines) {
-          if (!skipHeat && badges.heat_days !== null && (ln === String(badges.heat_days) || (badges.heat_raw && ln === badges.heat_raw))) {
-            skipHeat = true;
-            continue;
-          }
-          if (!skipUnread && badges.unread && ln === badges.unread) {
-            skipUnread = true;
-            continue;
-          }
-          filteredLines.push(ln);
-        }
+        const card = extractCardLines(el, badges);
+        const filteredLines = card.filteredLines;
         const timeIdx = filteredLines.findIndex(x => timeRe.test(x));
-        const domName = filteredLines[0] || "";
+        const domName = card.primaryTitle;
         const timeStr = timeIdx >= 0 ? filteredLines[timeIdx] : "";
         const preview = timeIdx >= 0 ? filteredLines.slice(timeIdx + 1).join(" ") : filteredLines.slice(1).join(" ");
         const name = (fiber && fiber.name) || domName;
@@ -357,7 +767,7 @@
           time: safeStr(timeStr, 40),
           preview: safeStr(preview, 90),
           source: fiber ? "data-e2e+fiber" : "data-e2e+dom",
-          center: { x: Math.round((r.left + r.width / 2) * 10) / 10, y: Math.round((r.top + r.height / 2) * 10) / 10 }
+          center: rectCenter(r)
         });
       }
     } else {
