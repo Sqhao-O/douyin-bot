@@ -3391,9 +3391,12 @@ console.log(JSON.stringify({{ synced, conflict, emptyChat, headerOnly }}));
                     health_check_fn=lambda _c: fake_health,
                     ensure_open_fn=lambda _c, _name: mismatch_res,
                 )
-            self.assertEqual(code_au, EXIT_FAILED_DEFINITE)
+            # Issue #17 Criterion 1: failing to open target chat during --audit-retry MUST keep
+            # ledger in UNKNOWN_NEED_AUDIT and exit 6 (EXIT_UNKNOWN_AUDIT), never release or exit 4.
+            self.assertEqual(code_au, EXIT_UNKNOWN_AUDIT)
             self.assertFalse(out_au["ok"])
             self.assertEqual(out_au["error"], "chat_open_target_mismatch:TargetChat")
+            self.assertEqual(out_au["ledger_status"], runtime_ledger.STATUS_UNKNOWN_NEED_AUDIT)
             self.assertEqual(cdp_audit.calls, [])
             row_au = runtime_ledger.get_action("t_i14_audit", "TargetChat", "chat_send", db_path=db_path)
             self.assertEqual(row_au["status"], runtime_ledger.STATUS_UNKNOWN_NEED_AUDIT)
@@ -4470,6 +4473,573 @@ console.log(JSON.stringify({{ c0, c1, c2, cBody }}));
             self.assertEqual(code_ae, EXIT_UNKNOWN_AUDIT)
             self.assertFalse(out_ae["ok"])
             self.assertEqual(out_ae["error"], "read_err")
+
+
+class TestIssue17ChatAuditRetryFailClosedAndTimeBounded(unittest.TestCase):
+    """Issue #17: Fail-closed, modality-aware, time-bounded --audit-retry for text, image, and image_text."""
+
+    def _setup_env(self, td: Path, chat_name: str = "示例好友"):
+        td.mkdir(parents=True, exist_ok=True)
+        db_path = td / "state.db"
+        env_path = td / "send.env"
+        _init_temp_state_db(db_path)
+        runtime_ledger.init_schema(db_path)
+        env_path.write_text("DOUYIN_BOT_ALLOW_SEND=1\nSEESTARS_ALLOW_SEND=1\n", encoding="utf-8")
+        con = sqlite3.connect(str(db_path))
+        try:
+            con.execute("INSERT OR IGNORE INTO allowed_chats(chat_name, note) VALUES(?, 'test')", (chat_name,))
+            con.commit()
+        finally:
+            con.close()
+        return db_path, env_path
+
+    def _seed_unknown_row(
+        self,
+        db_path: Path,
+        task_id: str,
+        chat_name: str,
+        *,
+        attempt_epoch: float,
+        detail: str = "prior_timeout",
+        cid: str | None = None,
+    ) -> None:
+        import datetime as _dt
+
+        runtime_ledger.claim(task_id, chat_name, "chat_send", db_path=db_path)
+        runtime_ledger.mark(
+            task_id,
+            chat_name,
+            "chat_send",
+            runtime_ledger.STATUS_UNKNOWN_NEED_AUDIT,
+            cid=cid,
+            detail=detail,
+            db_path=db_path,
+        )
+        utc_str = _dt.datetime.fromtimestamp(attempt_epoch, tz=_dt.timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+        con = sqlite3.connect(str(db_path))
+        try:
+            con.execute(
+                "UPDATE douyin_actions SET created_at=?, updated_at=? WHERE task_id=? AND aweme_id=? AND action_type='chat_send'",
+                (utc_str, utc_str, task_id, chat_name),
+            )
+            con.commit()
+        finally:
+            con.close()
+
+    def _make_retry_text_cdp(self, sent_text: str = "好的", msg_id: str = "7000000000000001099"):
+        sent_enter = [False]
+        snap_before = {
+            "ok": True,
+            "total_boxes": 2,
+            "baseline_tail_msg_key": "7000000000000001000",
+            "baseline_self_count": 1,
+            "baseline_error_icon_count": 0,
+            "tail_msg": {"server_id": "7000000000000001000", "is_from_me": False, "kind": "text", "text": "在吗"},
+        }
+        snap_after = {
+            "ok": True,
+            "total_boxes": 3,
+            "baseline_tail_msg_key": msg_id,
+            "baseline_self_count": 2,
+            "baseline_error_icon_count": 0,
+            "tail_msg": {
+                "server_id": msg_id,
+                "is_from_me": True,
+                "is_delivered": True,
+                "flight_status": 4,
+                "has_failed_icon": False,
+                "kind": "text",
+                "text": sent_text,
+            },
+        }
+
+        def _js(target, args=None):
+            if target == "chat_probe.js" and isinstance(args, dict) and args.get("action") == "snapshot_baseline":
+                return snap_after if sent_enter[0] else snap_before
+            if target == "composer.js":
+                cleared = sent_enter[0]
+                return {
+                    "ok": True,
+                    "found": True,
+                    "focused": True,
+                    "engine": "slate",
+                    "center": {"x": 500.0, "y": 670.0},
+                    "rect": {"x": 320, "y": 650, "width": 800, "height": 40},
+                    "clean_text": "" if cleared else sent_text,
+                    "composer_cleared": cleared,
+                }
+            return None
+
+        cdp = _FakeCDP(
+            eval_side_effects=[_js] * 40,
+            call_responses={"Network.getResponseBody": {"body": '{"status_code":0}', "base64Encoded": False}},
+        )
+        orig_call = cdp.call
+
+        def _call(method, params=None, **kwargs):
+            if method == "Input.dispatchKeyEvent" and (params or {}).get("type") == "keyUp" and (params or {}).get("key") == "Enter":
+                sent_enter[0] = True
+                cdp.events.extend([
+                    {"method": "Network.requestWillBeSent", "params": {"requestId": "im_retry_1", "request": {"url": "https://imapi.douyin.com/v1/message/send", "method": "POST"}}},
+                    {"method": "Network.responseReceived", "params": {"requestId": "im_retry_1", "response": {"url": "https://imapi.douyin.com/v1/message/send", "status": 200, "mimeType": "application/json"}}},
+                    {"method": "Network.loadingFinished", "params": {"requestId": "im_retry_1"}},
+                ])
+            return orig_call(method, params, **kwargs)
+
+        cdp.call = _call
+        return cdp
+
+    def test_timestamp_parser_utc_local_iso_and_epoch_variants(self):
+        from douyin_bot.features.chat.actions import _parse_timestamp_epoch
+
+        base = 1766304000.0  # 2025-12-21 08:00:00 UTC
+        self.assertAlmostEqual(_parse_timestamp_epoch("2025-12-21 08:00:00", naive_is_utc=True), base, places=2)
+        self.assertAlmostEqual(_parse_timestamp_epoch("2025-12-21T08:00:00Z", naive_is_utc=False), base, places=2)
+        self.assertAlmostEqual(_parse_timestamp_epoch("2025-12-21T16:00:00+08:00", naive_is_utc=False), base, places=2)
+        self.assertAlmostEqual(_parse_timestamp_epoch("2025-12-21T16:00:00+0800", naive_is_utc=False), base, places=2)
+        self.assertAlmostEqual(_parse_timestamp_epoch(int(base), naive_is_utc=False), base, places=2)
+        self.assertAlmostEqual(_parse_timestamp_epoch(int(base * 1000), naive_is_utc=False), base, places=2)
+        self.assertAlmostEqual(_parse_timestamp_epoch(str(int(base * 1000)), naive_is_utc=False), base, places=2)
+        # Round-trip local format_chat_timestamp -> _parse_timestamp_epoch(naive_is_utc=False)
+        local_str = dchat.format_chat_timestamp(base)
+        self.assertAlmostEqual(_parse_timestamp_epoch(local_str, naive_is_utc=False), base, places=2)
+        # Unreliable relative / partial DOM labels MUST return None
+        for bad in ("", None, True, 0, "14:22", "昨天 14:22", "刚刚", "3分钟前", "2025-12-21 16:00"):
+            self.assertIsNone(_parse_timestamp_epoch(bad, naive_is_utc=False), msg=f"expected None for {bad!r}")
+
+    def test_pure_image_audit_confirmed_in_window_skips_without_resending(self):
+        """Scenario 1: pure image delivered within ledger time window -> CONFIRMED, exit 0, zero re-upload."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            db_path, env_path = self._setup_env(root)
+            img = root / "photo.png"
+            img.write_bytes(b"\x89PNG\r\n\x1a\n" + b"A" * 32)
+            base_epoch = 1766304000.0
+            self._seed_unknown_row(db_path, "t_i17_img_ok", "示例好友", attempt_epoch=base_epoch, detail="image_delivery_unverified")
+
+            recent_msgs = {
+                "ok": True,
+                "total_dom_boxes": 2,
+                "messages": [
+                    {"box_idx": 1, "msg_id": "7000000000000001001", "is_from_me": False, "kind": "text", "text": "发图看看", "time": dchat.format_chat_timestamp(base_epoch - 60)},
+                    {"box_idx": 0, "msg_id": "7000000000000001002", "is_from_me": True, "kind": "image", "text": "", "time": dchat.format_chat_timestamp(base_epoch + 3)},
+                ],
+            }
+            fake_health = {"logged_in": True, "captcha_detected": False, "url": "https://www.douyin.com/chat", "title": "示例好友"}
+            cdp = _FakeCDP()
+            with mock.patch("douyin_bot.runtime.guards.evaluate_write_safety_guards", return_value={"ok": True, "blocked_by": []}), \
+                 mock.patch("douyin_bot.features.chat.actions.collect_chat_messages", return_value=recent_msgs), \
+                 mock.patch("douyin_bot.features.chat.actions.send_chat_image", side_effect=AssertionError("must not resend confirmed image")):
+                out, code = dchat.send_chat_message(
+                    "示例好友",
+                    image_path=str(img),
+                    send=True,
+                    task_id="t_i17_img_ok",
+                    audit_retry=True,
+                    db_path=db_path,
+                    send_env_file=env_path,
+                    connect_chat_fn=lambda **_kw: (cdp, {"created": False}),
+                    health_check_fn=lambda _c: fake_health,
+                    ensure_open_fn=lambda _c, _name: {"ok": True, "already_open": True},
+                )
+            self.assertEqual(code, EXIT_OK)
+            self.assertTrue(out["ok"] and out["skipped"])
+            self.assertFalse(out["sent"])
+            self.assertEqual(out["ledger_status"], runtime_ledger.STATUS_CONFIRMED)
+            self.assertEqual(out["cid"], "7000000000000001002")
+            row = runtime_ledger.get_action("t_i17_img_ok", "示例好友", "chat_send", db_path=db_path)
+            self.assertEqual(row["status"], runtime_ledger.STATUS_CONFIRMED)
+            self.assertEqual(row["cid"], "7000000000000001002")
+
+            # Also verify msg_type=27 fallback + 15s clock skew tolerance (base_epoch - 8s)
+            self._seed_unknown_row(db_path, "t_i17_img_skew", "示例好友", attempt_epoch=base_epoch, detail="image_delivery_unverified")
+            skew_msgs = {
+                "ok": True,
+                "total_dom_boxes": 1,
+                "messages": [
+                    {"box_idx": 0, "msg_id": "7000000000000001003", "is_from_me": True, "kind": "", "msg_type": 27, "text": "", "created_at": int((base_epoch - 8) * 1000)},
+                ],
+            }
+            with mock.patch("douyin_bot.runtime.guards.evaluate_write_safety_guards", return_value={"ok": True, "blocked_by": []}), \
+                 mock.patch("douyin_bot.features.chat.actions.collect_chat_messages", return_value=skew_msgs), \
+                 mock.patch("douyin_bot.features.chat.actions.send_chat_image", side_effect=AssertionError("must not resend confirmed image")):
+                out_s, code_s = dchat.send_chat_message(
+                    "示例好友",
+                    image_path=str(img),
+                    send=True,
+                    task_id="t_i17_img_skew",
+                    audit_retry=True,
+                    db_path=db_path,
+                    send_env_file=env_path,
+                    connect_chat_fn=lambda **_kw: (_FakeCDP(), {"created": False}),
+                    health_check_fn=lambda _c: fake_health,
+                    ensure_open_fn=lambda _c, _name: {"ok": True, "already_open": True},
+                )
+            self.assertEqual(code_s, EXIT_OK)
+            self.assertTrue(out_s["ok"] and out_s["skipped"])
+            self.assertEqual(out_s["cid"], "7000000000000001003")
+
+    def test_pure_image_without_reliable_timestamps_or_coverage_refuses_release_exit_6(self):
+        """Scenario 2: pure image lacking reliable timestamps / pre-window anchor -> exit 6, zero re-upload."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            db_path, env_path = self._setup_env(root)
+            img = root / "photo.png"
+            img.write_bytes(b"\x89PNG\r\n\x1a\n" + b"B" * 32)
+            base_epoch = 1766304000.0
+            fake_health = {"logged_in": True, "captcha_detected": False, "url": "https://www.douyin.com/chat", "title": "示例好友"}
+
+            cases = [
+                ("relative_dom_time_only", {"ok": True, "total_dom_boxes": 1, "messages": [{"box_idx": 0, "msg_id": "7000000000000001010", "is_from_me": False, "kind": "text", "text": "发图看看", "time": "14:22"}]}),
+                ("untimestamped_own_image", {"ok": True, "total_dom_boxes": 1, "messages": [{"box_idx": 0, "msg_id": "7000000000000001011", "is_from_me": True, "kind": "image", "text": "", "time": ""}]}),
+                ("empty_messages", {"ok": True, "total_dom_boxes": 0, "messages": []}),
+                ("no_pre_window_anchor", {"ok": True, "total_dom_boxes": 2, "messages": [{"box_idx": 0, "msg_id": "7000000000000001012", "is_from_me": False, "kind": "text", "text": "新消息", "time": dchat.format_chat_timestamp(base_epoch + 5)}]}),
+            ]
+            for label, recent_msgs in cases:
+                tid = f"t_i17_img_inc_{label}"
+                self._seed_unknown_row(db_path, tid, "示例好友", attempt_epoch=base_epoch, detail="image_delivery_unverified")
+                cdp = _FakeCDP()
+                with mock.patch("douyin_bot.runtime.guards.evaluate_write_safety_guards", return_value={"ok": True, "blocked_by": []}), \
+                     mock.patch("douyin_bot.features.chat.actions.collect_chat_messages", return_value=recent_msgs), \
+                     mock.patch("douyin_bot.features.chat.actions.send_chat_image", side_effect=AssertionError(f"must not resend image on {label}")):
+                    out, code = dchat.send_chat_message(
+                        "示例好友",
+                        image_path=str(img),
+                        send=True,
+                        task_id=tid,
+                        audit_retry=True,
+                        db_path=db_path,
+                        send_env_file=env_path,
+                        connect_chat_fn=lambda **_kw: (cdp, {"created": False}),
+                        health_check_fn=lambda _c: fake_health,
+                        ensure_open_fn=lambda _c, _name: {"ok": True, "already_open": True},
+                    )
+                self.assertEqual(code, EXIT_UNKNOWN_AUDIT, msg=label)
+                self.assertFalse(out["ok"], msg=label)
+                self.assertFalse(out["sent"], msg=label)
+                self.assertEqual(out["ledger_status"], runtime_ledger.STATUS_UNKNOWN_NEED_AUDIT, msg=label)
+                row = runtime_ledger.get_action(tid, "示例好友", "chat_send", db_path=db_path)
+                self.assertEqual(row["status"], runtime_ledger.STATUS_UNKNOWN_NEED_AUDIT, msg=label)
+
+    def test_partial_image_text_never_resends_duplicate_image_and_exits_6(self):
+        """Scenario 3: image_text with image_confirmed_text_unverified MUST NEVER release & re-send Phase A image."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            db_path, env_path = self._setup_env(root)
+            img = root / "card.png"
+            img.write_bytes(b"\x89PNG\r\n\x1a\n" + b"C" * 32)
+            base_epoch = 1766304000.0
+            fake_health = {"logged_in": True, "captcha_detected": False, "url": "https://www.douyin.com/chat", "title": "示例好友"}
+
+            # 3a) Text NOT present in window (even with a 3-day-old historical matching text!) -> exit 6, zero image resend!
+            self._seed_unknown_row(
+                db_path,
+                "t_i17_partial_block",
+                "示例好友",
+                attempt_epoch=base_epoch,
+                detail="image_confirmed_text_unverified:chat_send_unverified",
+            )
+            recent_without_new_text = {
+                "ok": True,
+                "total_dom_boxes": 2,
+                "messages": [
+                    {"box_idx": 1, "msg_id": "7000000000000001020", "is_from_me": True, "kind": "text", "text": "附言文案", "time": dchat.format_chat_timestamp(base_epoch - 3 * 86400)},
+                    {"box_idx": 0, "msg_id": "7000000000000001021", "is_from_me": True, "kind": "image", "text": "", "time": dchat.format_chat_timestamp(base_epoch + 1)},
+                ],
+            }
+            cdp = _FakeCDP()
+            with mock.patch("douyin_bot.runtime.guards.evaluate_write_safety_guards", return_value={"ok": True, "blocked_by": []}), \
+                 mock.patch("douyin_bot.features.chat.actions.collect_chat_messages", return_value=recent_without_new_text), \
+                 mock.patch("douyin_bot.features.chat.actions.send_chat_image", side_effect=AssertionError("must NEVER re-upload image on partial image_text")):
+                out, code = dchat.send_chat_message(
+                    "示例好友",
+                    text="附言文案",
+                    image_path=str(img),
+                    send=True,
+                    task_id="t_i17_partial_block",
+                    audit_retry=True,
+                    db_path=db_path,
+                    send_env_file=env_path,
+                    connect_chat_fn=lambda **_kw: (cdp, {"created": False}),
+                    health_check_fn=lambda _c: fake_health,
+                    ensure_open_fn=lambda _c, _name: {"ok": True, "already_open": True},
+                )
+            self.assertEqual(code, EXIT_UNKNOWN_AUDIT)
+            self.assertFalse(out["ok"] or out["sent"])
+            self.assertEqual(out["error"], "audit_inconclusive_partial_image_text")
+            self.assertIn("image_confirmed_text_unverified", out["audit"]["detail"])
+            self.assertEqual(cdp.calls, [])
+            row = runtime_ledger.get_action("t_i17_partial_block", "示例好友", "chat_send", db_path=db_path)
+            self.assertEqual(row["status"], runtime_ledger.STATUS_UNKNOWN_NEED_AUDIT)
+
+            # 3b) Text ALSO landed in window -> CONFIRMED exit 0 without re-uploading image!
+            self._seed_unknown_row(
+                db_path,
+                "t_i17_partial_landed",
+                "示例好友",
+                attempt_epoch=base_epoch,
+                detail="image_confirmed_text_unverified:chat_send_unverified",
+            )
+            recent_with_text = {
+                "ok": True,
+                "total_dom_boxes": 2,
+                "messages": [
+                    {"box_idx": 1, "msg_id": "7000000000000001022", "is_from_me": True, "kind": "image", "text": "", "time": dchat.format_chat_timestamp(base_epoch + 1)},
+                    {"box_idx": 0, "msg_id": "7000000000000001023", "is_from_me": True, "kind": "text", "text": "附言文案", "time": dchat.format_chat_timestamp(base_epoch + 4)},
+                ],
+            }
+            with mock.patch("douyin_bot.runtime.guards.evaluate_write_safety_guards", return_value={"ok": True, "blocked_by": []}), \
+                 mock.patch("douyin_bot.features.chat.actions.collect_chat_messages", return_value=recent_with_text), \
+                 mock.patch("douyin_bot.features.chat.actions.send_chat_image", side_effect=AssertionError("must not resend image")):
+                out2, code2 = dchat.send_chat_message(
+                    "示例好友",
+                    text="附言文案",
+                    image_path=str(img),
+                    send=True,
+                    task_id="t_i17_partial_landed",
+                    audit_retry=True,
+                    db_path=db_path,
+                    send_env_file=env_path,
+                    connect_chat_fn=lambda **_kw: (_FakeCDP(), {"created": False}),
+                    health_check_fn=lambda _c: fake_health,
+                    ensure_open_fn=lambda _c, _name: {"ok": True, "already_open": True},
+                )
+            self.assertEqual(code2, EXIT_OK)
+            self.assertTrue(out2["ok"] and out2["skipped"])
+            self.assertEqual(out2["ledger_status"], runtime_ledger.STATUS_CONFIRMED)
+
+            # 3c) image_text Phase A timeout (detail="image_delivery_unverified") where image ACTUALLY landed without text ->
+            # MUST NOT return absent: True (would re-upload duplicate image!), returns exit 6!
+            self._seed_unknown_row(db_path, "t_i17_phase_a_img_only", "示例好友", attempt_epoch=base_epoch, detail="image_delivery_unverified")
+            with mock.patch("douyin_bot.runtime.guards.evaluate_write_safety_guards", return_value={"ok": True, "blocked_by": []}), \
+                 mock.patch("douyin_bot.features.chat.actions.collect_chat_messages", return_value=recent_without_new_text), \
+                 mock.patch("douyin_bot.features.chat.actions.send_chat_image", side_effect=AssertionError("must not re-upload landed image")):
+                out3, code3 = dchat.send_chat_message(
+                    "示例好友",
+                    text="附言文案",
+                    image_path=str(img),
+                    send=True,
+                    task_id="t_i17_phase_a_img_only",
+                    audit_retry=True,
+                    db_path=db_path,
+                    send_env_file=env_path,
+                    connect_chat_fn=lambda **_kw: (_FakeCDP(), {"created": False}),
+                    health_check_fn=lambda _c: fake_health,
+                    ensure_open_fn=lambda _c, _name: {"ok": True, "already_open": True},
+                )
+            self.assertEqual(code3, EXIT_UNKNOWN_AUDIT)
+            self.assertFalse(out3["ok"] or out3["sent"])
+            self.assertEqual(out3["error"], "audit_inconclusive_partial_image_text")
+            self.assertEqual(runtime_ledger.get_action("t_i17_phase_a_img_only", "示例好友", "chat_send", db_path=db_path)["status"], runtime_ledger.STATUS_UNKNOWN_NEED_AUDIT)
+
+    def test_open_or_read_failure_during_audit_retry_fails_closed_exit_6(self):
+        """Scenario 4: ensure_conversation_open or collect_chat_messages failure MUST exit 6 & keep UNKNOWN_NEED_AUDIT."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            db_path, env_path = self._setup_env(root)
+            base_epoch = 1766304000.0
+            fake_health = {"logged_in": True, "captcha_detected": False, "url": "https://www.douyin.com/chat", "title": "示例好友"}
+
+            # 4a) ensure_conversation_open returns ok=False
+            self._seed_unknown_row(db_path, "t_i17_open_fail", "示例好友", attempt_epoch=base_epoch)
+            cdp_open = _FakeCDP()
+            with mock.patch("douyin_bot.runtime.guards.evaluate_write_safety_guards", return_value={"ok": True, "blocked_by": []}):
+                out_open, code_open = dchat.send_chat_message(
+                    "示例好友",
+                    text="好的",
+                    send=True,
+                    task_id="t_i17_open_fail",
+                    audit_retry=True,
+                    db_path=db_path,
+                    send_env_file=env_path,
+                    connect_chat_fn=lambda **_kw: (cdp_open, {"created": False}),
+                    health_check_fn=lambda _c: fake_health,
+                    ensure_open_fn=lambda _c, _name: {"ok": False},
+                )
+            self.assertEqual(code_open, EXIT_UNKNOWN_AUDIT)
+            self.assertFalse(out_open["ok"] or out_open["sent"])
+            self.assertEqual(out_open["error"], "audit_chat_read_failed")
+            self.assertEqual(cdp_open.calls, [])
+            self.assertEqual(runtime_ledger.get_action("t_i17_open_fail", "示例好友", "chat_send", db_path=db_path)["status"], runtime_ledger.STATUS_UNKNOWN_NEED_AUDIT)
+
+            # 4b) collect_chat_messages returns ok=False
+            self._seed_unknown_row(db_path, "t_i17_read_fail", "示例好友", attempt_epoch=base_epoch)
+            cdp_read = _FakeCDP()
+            with mock.patch("douyin_bot.runtime.guards.evaluate_write_safety_guards", return_value={"ok": True, "blocked_by": []}), \
+                 mock.patch("douyin_bot.features.chat.actions.collect_chat_messages", return_value={"ok": False, "error": "message_list_not_found"}):
+                out_read, code_read = dchat.send_chat_message(
+                    "示例好友",
+                    text="好的",
+                    send=True,
+                    task_id="t_i17_read_fail",
+                    audit_retry=True,
+                    db_path=db_path,
+                    send_env_file=env_path,
+                    connect_chat_fn=lambda **_kw: (cdp_read, {"created": False}),
+                    health_check_fn=lambda _c: fake_health,
+                    ensure_open_fn=lambda _c, _name: {"ok": True, "already_open": True},
+                )
+            self.assertEqual(code_read, EXIT_UNKNOWN_AUDIT)
+            self.assertFalse(out_read["ok"] or out_read["sent"])
+            self.assertEqual(out_read["error"], "audit_chat_read_failed")
+            self.assertEqual(cdp_read.calls, [])
+            self.assertEqual(runtime_ledger.get_action("t_i17_read_fail", "示例好友", "chat_send", db_path=db_path)["status"], runtime_ledger.STATUS_UNKNOWN_NEED_AUDIT)
+
+    def test_historical_same_text_before_ledger_time_never_false_confirms_and_releases_for_retry(self):
+        """Scenario 5: a 3-day-old '好的' MUST NOT falsely confirm; with full coverage it releases and retries."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            db_path, env_path = self._setup_env(root)
+            base_epoch = 1766304000.0
+            fake_health = {"logged_in": True, "captcha_detected": False, "url": "https://www.douyin.com/chat", "title": "示例好友"}
+
+            # 5a) Reliable 3-day-old matching text + no matching text in window -> releases and retries send!
+            self._seed_unknown_row(db_path, "t_i17_hist_retry", "示例好友", attempt_epoch=base_epoch)
+            recent_hist = {
+                "ok": True,
+                "total_dom_boxes": 2,
+                "messages": [
+                    {"box_idx": 1, "msg_id": "7000000000000001050", "is_from_me": True, "kind": "text", "text": "好的", "time": dchat.format_chat_timestamp(base_epoch - 3 * 86400)},
+                    {"box_idx": 0, "msg_id": "7000000000000001051", "is_from_me": False, "kind": "text", "text": "在吗", "time": dchat.format_chat_timestamp(base_epoch - 30)},
+                ],
+            }
+            retry_cdp = self._make_retry_text_cdp(sent_text="好的", msg_id="7000000000000001052")
+            with mock.patch("douyin_bot.runtime.guards.evaluate_write_safety_guards", return_value={"ok": True, "blocked_by": []}), \
+                 mock.patch("douyin_bot.features.chat.actions.collect_chat_messages", return_value=recent_hist), \
+                 mock.patch("douyin_bot.runtime.safety.capture_visible_toast", return_value=""), \
+                 mock.patch("douyin_bot.features.chat.actions.time.sleep", return_value=None):
+                out, code = dchat.send_chat_message(
+                    "示例好友",
+                    text="好的",
+                    send=True,
+                    task_id="t_i17_hist_retry",
+                    audit_retry=True,
+                    db_path=db_path,
+                    send_env_file=env_path,
+                    connect_chat_fn=lambda **_kw: (retry_cdp, {"created": False}),
+                    health_check_fn=lambda _c: fake_health,
+                    ensure_open_fn=lambda _c, _name: {"ok": True, "already_open": True},
+                )
+            self.assertEqual(code, EXIT_OK)
+            self.assertTrue(out["ok"] and out["sent"])
+            self.assertFalse(out.get("skipped", False))
+            self.assertEqual(out["cid"], "7000000000000001052")
+            row = runtime_ledger.get_action("t_i17_hist_retry", "示例好友", "chat_send", db_path=db_path)
+            self.assertEqual(row["status"], runtime_ledger.STATUS_CONFIRMED)
+            self.assertEqual(row["attempt_count"], 2)
+
+            # 5b) Same text WITHOUT reliable timestamp ("昨天 12:00") -> neither false-CONFIRMED nor blindly released (exit 6)
+            self._seed_unknown_row(db_path, "t_i17_hist_nots", "示例好友", attempt_epoch=base_epoch)
+            recent_nots = {
+                "ok": True,
+                "total_dom_boxes": 1,
+                "messages": [
+                    {"box_idx": 0, "msg_id": "7000000000000001053", "is_from_me": True, "kind": "text", "text": "好的", "time": "昨天 12:00"},
+                ],
+            }
+            cdp_nots = _FakeCDP()
+            with mock.patch("douyin_bot.runtime.guards.evaluate_write_safety_guards", return_value={"ok": True, "blocked_by": []}), \
+                 mock.patch("douyin_bot.features.chat.actions.collect_chat_messages", return_value=recent_nots):
+                out_n, code_n = dchat.send_chat_message(
+                    "示例好友",
+                    text="好的",
+                    send=True,
+                    task_id="t_i17_hist_nots",
+                    audit_retry=True,
+                    db_path=db_path,
+                    send_env_file=env_path,
+                    connect_chat_fn=lambda **_kw: (cdp_nots, {"created": False}),
+                    health_check_fn=lambda _c: fake_health,
+                    ensure_open_fn=lambda _c, _name: {"ok": True, "already_open": True},
+                )
+            self.assertEqual(code_n, EXIT_UNKNOWN_AUDIT)
+            self.assertFalse(out_n["ok"] or out_n["sent"])
+            self.assertEqual(cdp_nots.calls, [])
+            self.assertEqual(runtime_ledger.get_action("t_i17_hist_nots", "示例好友", "chat_send", db_path=db_path)["status"], runtime_ledger.STATUS_UNKNOWN_NEED_AUDIT)
+
+    def test_new_same_text_within_ledger_window_confirms_with_zero_duplicate_send(self):
+        """Scenario 6: new matching text inside [created_at - 15s, +inf) -> CONFIRMED, exit 0, zero resend."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            db_path, env_path = self._setup_env(root)
+            base_epoch = 1766304000.0
+            fake_health = {"logged_in": True, "captcha_detected": False, "url": "https://www.douyin.com/chat", "title": "示例好友"}
+            self._seed_unknown_row(db_path, "t_i17_txt_ok", "示例好友", attempt_epoch=base_epoch)
+
+            recent_new = {
+                "ok": True,
+                "total_dom_boxes": 2,
+                "messages": [
+                    {"box_idx": 1, "msg_id": "7000000000000001060", "is_from_me": False, "kind": "text", "text": "好的", "time": dchat.format_chat_timestamp(base_epoch + 1)},
+                    {"box_idx": 0, "msg_id": "7000000000000001061", "is_from_me": True, "kind": "text", "text": " 好的\u200b ", "time": dchat.format_chat_timestamp(base_epoch + 4)},
+                ],
+            }
+            cdp = _FakeCDP()
+            with mock.patch("douyin_bot.runtime.guards.evaluate_write_safety_guards", return_value={"ok": True, "blocked_by": []}), \
+                 mock.patch("douyin_bot.features.chat.actions.collect_chat_messages", return_value=recent_new):
+                out, code = dchat.send_chat_message(
+                    "示例好友",
+                    text="好的",
+                    send=True,
+                    task_id="t_i17_txt_ok",
+                    audit_retry=True,
+                    db_path=db_path,
+                    send_env_file=env_path,
+                    connect_chat_fn=lambda **_kw: (cdp, {"created": False}),
+                    health_check_fn=lambda _c: fake_health,
+                    ensure_open_fn=lambda _c, _name: {"ok": True, "already_open": True},
+                )
+            self.assertEqual(code, EXIT_OK)
+            self.assertTrue(out["ok"] and out["skipped"])
+            self.assertFalse(out["sent"])
+            self.assertEqual(out["ledger_status"], runtime_ledger.STATUS_CONFIRMED)
+            self.assertEqual(out["cid"], "7000000000000001061")
+            self.assertEqual(cdp.calls, [])
+            row = runtime_ledger.get_action("t_i17_txt_ok", "示例好友", "chat_send", db_path=db_path)
+            self.assertEqual(row["status"], runtime_ledger.STATUS_CONFIRMED)
+            self.assertEqual(row["attempt_count"], 1)
+
+    def test_truncated_15_message_window_fails_closed_exit_6(self):
+        """Truncated audit window (15 newer messages >= window_start) MUST return audit_inconclusive (exit 6)."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            db_path, env_path = self._setup_env(root)
+            base_epoch = 1766304000.0
+            fake_health = {"logged_in": True, "captcha_detected": False, "url": "https://www.douyin.com/chat", "title": "示例好友"}
+            self._seed_unknown_row(db_path, "t_i17_trunc", "示例好友", attempt_epoch=base_epoch)
+
+            newer_15 = [
+                {
+                    "box_idx": 14 - i,
+                    "msg_id": f"70000000000000010{70 + i:02d}",
+                    "is_from_me": False,
+                    "kind": "text",
+                    "text": f"后续刷屏消息{i}",
+                    "time": dchat.format_chat_timestamp(base_epoch + 10 + i),
+                }
+                for i in range(15)
+            ]
+            cdp = _FakeCDP()
+            with mock.patch("douyin_bot.runtime.guards.evaluate_write_safety_guards", return_value={"ok": True, "blocked_by": []}), \
+                 mock.patch("douyin_bot.features.chat.actions.collect_chat_messages", return_value={"ok": True, "total_dom_boxes": 25, "messages": newer_15}):
+                out, code = dchat.send_chat_message(
+                    "示例好友",
+                    text="好的",
+                    send=True,
+                    task_id="t_i17_trunc",
+                    audit_retry=True,
+                    db_path=db_path,
+                    send_env_file=env_path,
+                    connect_chat_fn=lambda **_kw: (cdp, {"created": False}),
+                    health_check_fn=lambda _c: fake_health,
+                    ensure_open_fn=lambda _c, _name: {"ok": True, "already_open": True},
+                )
+            self.assertEqual(code, EXIT_UNKNOWN_AUDIT)
+            self.assertFalse(out["ok"] or out["sent"])
+            self.assertEqual(out["error"], "audit_inconclusive")
+            self.assertIn("window_truncated", out["audit"]["detail"])
+            self.assertEqual(cdp.calls, [])
+            self.assertEqual(runtime_ledger.get_action("t_i17_trunc", "示例好友", "chat_send", db_path=db_path)["status"], runtime_ledger.STATUS_UNKNOWN_NEED_AUDIT)
 
 
 if __name__ == "__main__":
