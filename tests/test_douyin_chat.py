@@ -2216,6 +2216,147 @@ class TestChatLedgerAndThreeModalityVerification(unittest.TestCase):
             self.assertEqual(row["status"], "UNKNOWN_NEED_AUDIT")
             self.assertIn("image_confirmed_text_unverified", row["detail"])
 
+    def test_image_confirmed_with_post_send_captcha_preserves_confirmed_ledger_and_pauses_exit_3(self):
+        """
+        Issue #19 regression: when an image is ALREADY CONFIRMED and a post-send captcha Toast appears,
+        the ledger row MUST remain STATUS_CONFIRMED (NEVER downgraded to retryable STATUS_FAILED_DEFINITE),
+        while returning ok=False, EXIT_CAPTCHA_OR_AUTH (3), and entering PAUSED_FOR_HUMAN.
+        """
+        from douyin_bot.adapters.douyin.errors import classify_toast
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            db_path, env_path = self._setup_live_env(td_path)
+            img = td_path / "confirmed_cap.png"
+            img.write_bytes(b"\x89PNG\r\n\x1a\n" + b"K" * 32)
+
+            cap_toast_cls = classify_toast("请完成安全验证后继续", domain="chat")
+            self.assertTrue(cap_toast_cls["pause_for_human"])
+
+            confirmed_then_captcha_res = {
+                "ok": False,
+                "sent": True,
+                "verified": False,
+                "ledger_status": "CONFIRMED",
+                "exit_code": EXIT_CAPTCHA_OR_AUTH,
+                "msg_id": "7000000000000000977",
+                "toast_text": "请完成安全验证后继续",
+                "arbitration": {
+                    "ok": False,
+                    "verified": False,
+                    "ledger_status": "CONFIRMED",
+                    "exit_code": EXIT_CAPTCHA_OR_AUTH,
+                    "reason": "image_confirmed_but_post_captcha",
+                    "detail": "image_confirmed_but_post_captcha",
+                    "msg_id": "7000000000000000977",
+                    "toast": cap_toast_cls,
+                },
+            }
+            with mock.patch("douyin_bot.features.chat.actions.send_chat_image", return_value=confirmed_then_captcha_res):
+                out, code, _ = self._run_ctl_reply(
+                    ["say", "示例好友", "--image", str(img), "--task-id", "t_img_confirmed_cap"],
+                    db_path=db_path, env_path=env_path, cdp=self._make_text_cdp(),
+                )
+
+            self.assertEqual(code, EXIT_CAPTCHA_OR_AUTH)
+            self.assertFalse(out["ok"])
+            self.assertFalse(out["verified"])
+            self.assertEqual(out["ledger_status"], "CONFIRMED")
+            self.assertEqual(out["fsm_state"], "PAUSED_FOR_HUMAN")
+            row = runtime_ledger.get_action("t_img_confirmed_cap", "示例好友", "chat_send", db_path=db_path)
+            self.assertIsNotNone(row)
+            self.assertEqual(row["status"], runtime_ledger.STATUS_CONFIRMED)
+            self.assertNotEqual(row["status"], runtime_ledger.STATUS_FAILED_DEFINITE)
+            self.assertEqual(row["cid"], "7000000000000000977")
+            with mock.patch.object(self.ctl, "STATE_DB", db_path):
+                self.assertEqual(self.ctl.db_get("fsm_state"), "PAUSED_FOR_HUMAN")
+                # After human resolves captcha (IDLE), retrying the SAME task_id MUST skip without re-sending image!
+                self.ctl.db_set("fsm_state", "IDLE")
+
+            with mock.patch("douyin_bot.features.chat.actions.send_chat_image", side_effect=AssertionError("must not resend confirmed image")):
+                out_retry, code_retry, conn_retry = self._run_ctl_reply(
+                    ["say", "示例好友", "--image", str(img), "--task-id", "t_img_confirmed_cap"],
+                    db_path=db_path, env_path=env_path, cdp=None,
+                )
+            self.assertEqual(code_retry, EXIT_OK)
+            self.assertTrue(out_retry["ok"] and out_retry["skipped"])
+            self.assertEqual(out_retry["ledger_status"], "CONFIRMED")
+            conn_retry.assert_not_called()
+
+    def test_chat_send_reads_is_rate_limited_key_in_image_and_text_phases(self):
+        """
+        Issue #19 regression: verify `toast_cls.get("is_rate_limited")` (not typo `is_rate_limit`)
+        triggers `rate_limited=True` and records cooldown in BOTH image_done and text phases
+        even when raw toast string fallback does not match RATE_LIMIT_MSG_RE.
+        """
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            db_path, env_path = self._setup_live_env(td_path)
+            img = td_path / "rl.png"
+            img.write_bytes(b"\x89PNG\r\n\x1a\n" + b"R" * 32)
+
+            # 1) Image phase: toast_cls carries is_rate_limited=True while raw toast_text is empty
+            img_rl_res = {
+                "ok": False,
+                "sent": True,
+                "verified": False,
+                "ledger_status": "FAILED_DEFINITE",
+                "exit_code": EXIT_FAILED_DEFINITE,
+                "toast_text": "",
+                "reason": "reject_toast:rate_limited",
+                "arbitration": {
+                    "ok": False,
+                    "verified": False,
+                    "ledger_status": "FAILED_DEFINITE",
+                    "exit_code": EXIT_FAILED_DEFINITE,
+                    "reason": "reject_toast:rate_limited",
+                    "detail": "rate_limited_from_toast_cls",
+                    "toast": {
+                        "toast_text": "",
+                        "polarity": "negative",
+                        "category": "rate_limited",
+                        "pause_for_human": False,
+                        "is_rate_limited": True,
+                        "is_definite_failure": True,
+                    },
+                },
+            }
+            with mock.patch("douyin_bot.features.chat.actions.send_chat_image", return_value=img_rl_res):
+                out_img, code_img, _ = self._run_ctl_reply(
+                    ["say", "示例好友", "--image", str(img), "--task-id", "t_img_rl_key"],
+                    db_path=db_path, env_path=env_path, cdp=self._make_text_cdp(),
+                )
+            self.assertEqual(code_img, EXIT_FAILED_DEFINITE)
+            self.assertTrue(out_img["rate_limited"])
+            self.assertIn("cooldown", out_img)
+
+            # 2) Text phase: arbitrate_chat_send returns toast_cls with is_rate_limited=True while toast_text=""
+            fake_text_arb = {
+                "ok": False,
+                "verified": False,
+                "ledger_status": "FAILED_DEFINITE",
+                "exit_code": EXIT_FAILED_DEFINITE,
+                "reason": "reject_toast:rate_limited",
+                "detail": "rate_limited_from_toast_cls",
+                "toast": {
+                    "toast_text": "",
+                    "polarity": "negative",
+                    "category": "rate_limited",
+                    "pause_for_human": False,
+                    "is_rate_limited": True,
+                    "is_definite_failure": True,
+                },
+            }
+            with mock.patch("douyin_bot.adapters.douyin.evidence.arbitrate_chat_send", return_value=fake_text_arb):
+                out_txt, code_txt, _ = self._run_ctl_reply(
+                    ["say", "示例好友", "测试限流键名", "--task-id", "t_txt_rl_key"],
+                    db_path=db_path, env_path=env_path, cdp=self._make_text_cdp(),
+                    toast_text="",
+                )
+            self.assertEqual(code_txt, EXIT_FAILED_DEFINITE)
+            self.assertTrue(out_txt["rate_limited"])
+            self.assertIn("cooldown", out_txt)
+
 
 class TestIssue15ImSendXhrArbiterRegression(unittest.TestCase):
     """End-to-end offline regressions linking CDPNetworkTap -> _extract_im_xhrs_from_tap -> arbitrate_chat_send."""

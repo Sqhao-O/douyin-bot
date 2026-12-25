@@ -190,6 +190,56 @@ class TestDouyinErrorTranslator(unittest.TestCase):
         self.assertIsNone(r_bad["error_code"])
         r_bad["human_message"].encode("utf-8")
 
+    def test_issue19_narrowed_regexes_avoid_positive_false_positives_and_match_adapter(self):
+        from douyin_bot.adapters.douyin import errors as dy_errors
+        from douyin_bot.runtime import safety as rt_safety
+
+        # Single source of truth: runtime.safety and adapters.douyin.errors share exact implementation
+        self.assertIs(dy_errors.translate_douyin_error, rt_safety.translate_douyin_error)
+        self.assertIs(dy_errors.DOUYIN_ERROR_MAP, rt_safety.DOUYIN_ERROR_MAP)
+
+        non_negative_cases = (
+            "审核通过",
+            "已提交审核",
+            "已发送，审核中",
+            "验证通过",
+            "验证成功",
+            "身份已验证",
+            "已验证",
+            "verify ok",
+            "你们已成为互关好友",
+            "请友善发言",
+            "文明友善发言",
+            "已发送",
+        )
+        for text in non_negative_cases:
+            res_rt = rt_safety.translate_douyin_error(None, toast_text=text)
+            res_adp = dy_errors.translate_douyin_error(None, toast_text=text)
+            self.assertEqual(res_rt, res_adp, msg=text)
+            self.assertEqual(res_rt["error_category"], "unknown", msg=text)
+            self.assertFalse(res_rt["pause_for_human"], msg=text)
+
+        real_negative_cases = (
+            ("请完成安全验证", "captcha_required", True),
+            ("向右拖动滑块", "captcha_required", True),
+            ("需要验证码", "captcha_required", True),
+            ("触发风控", "captcha_required", True),
+            ("captcha required", "captcha_required", True),
+            ("verify required", "captcha_required", True),
+            ("verify failed", "captcha_required", True),
+            ("评论包含敏感词，审核未通过", "content_blocked", False),
+            ("内容违规，违反社区规范", "content_blocked", False),
+            ("对方未关注你，最多发送1条", "blocked_by_user", False),
+            ("仅互关好友可私信", "blocked_by_user", False),
+            ("操作过于频繁，请稍后再试", "rate_limited", False),
+        )
+        for text, expected_cat, expected_pause in real_negative_cases:
+            res_rt = rt_safety.translate_douyin_error(None, toast_text=text)
+            res_adp = dy_errors.translate_douyin_error(None, toast_text=text)
+            self.assertEqual(res_rt, res_adp, msg=text)
+            self.assertEqual(res_rt["error_category"], expected_cat, msg=text)
+            self.assertEqual(res_rt["pause_for_human"], expected_pause, msg=text)
+
 
 class TestCaptureVisibleToast(unittest.TestCase):
     def test_captures_and_sanitizes_toast(self):
