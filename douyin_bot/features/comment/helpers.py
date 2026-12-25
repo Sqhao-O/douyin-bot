@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import re
 import time
+import unicodedata
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple, Union
 import urllib.parse
@@ -242,30 +243,138 @@ def _merge_xhr_and_dom_comments(xhr_comments: List[Dict[str, Any]], dom_items: L
     return merged
 
 
-def check_duplicate_comments(comments: List[Dict[str, Any]], author_substr: str, target_text: str, mode: str = "any") -> Dict[str, Any]:
+def _strip_trailing_decorative(text: str) -> str:
+    """Strip trailing decorative symbols, emojis, punctuation & whitespace; keep letters/CJK/digits/underscores."""
+    s = normalize_comment_text(text)
+    i = len(s)
+    while i > 0:
+        ch = s[i - 1]
+        cat = unicodedata.category(ch)
+        if cat[0] in ("L", "N") or ch == "_":
+            break
+        i -= 1
+    return s[:i].strip()
+
+
+def _extract_comment_user_ids(comment: Dict[str, Any]) -> Tuple[str, str]:
+    user = comment.get("user") if isinstance(comment.get("user"), dict) else {}
+    raw_uid = comment.get("author_uid") or comment.get("uid") or user.get("uid") or ""
+    uid = str(raw_uid).strip()
+    if uid == "0":
+        uid = ""
+    raw_sec_uid = (
+        comment.get("author_sec_uid")
+        or comment.get("sec_uid")
+        or comment.get("secUid")
+        or user.get("sec_uid")
+        or user.get("secUid")
+        or ""
+    )
+    sec_uid = str(raw_sec_uid).strip()
+    return uid, sec_uid
+
+
+def _author_nickname_matches(comment_author: str, expected_author: str) -> bool:
+    a_norm = normalize_comment_text(expected_author).lower()
+    c_norm = normalize_comment_text(comment_author).lower()
+    if not a_norm or not c_norm:
+        return False
+    if c_norm == a_norm:
+        return True
+    c_base = _strip_trailing_decorative(c_norm)
+    if c_base and c_base == a_norm:
+        return True
+    a_base = _strip_trailing_decorative(a_norm)
+    if a_base and c_norm == a_base:
+        return True
+    return False
+
+
+def _author_matches_comment(
+    comment: Dict[str, Any],
+    *,
+    author_substr: str = "",
+    author_uid: str = "",
+    author_sec_uid: str = "",
+) -> bool:
+    want_uid = str(author_uid or "").strip()
+    if want_uid == "0":
+        want_uid = ""
+    want_sec_uid = str(author_sec_uid or "").strip()
+    c_uid, c_sec_uid = _extract_comment_user_ids(comment)
+    if want_uid and c_uid:
+        return c_uid == want_uid
+    if want_sec_uid and c_sec_uid:
+        return c_sec_uid == want_sec_uid
+    return _author_nickname_matches(str(comment.get("author") or ""), author_substr)
+
+
+def check_duplicate_comments(
+    comments: List[Dict[str, Any]],
+    author_substr: str,
+    target_text: str,
+    mode: str = "same-text",
+    author_uid: str = "",
+    author_sec_uid: str = "",
+) -> Dict[str, Any]:
     if mode not in ("any", "same-text", "off"):
         raise ValueError(f"invalid_dedupe_mode:{mode}")
-    author_key = normalize_comment_text(author_substr).lower()
+    author_norm = normalize_comment_text(author_substr)
+    want_uid = str(author_uid or "").strip()
+    if want_uid == "0":
+        want_uid = ""
+    want_sec_uid = str(author_sec_uid or "").strip()
+    has_identity = bool(author_norm or want_uid or want_sec_uid)
+
+    if mode == "off":
+        enabled, skipped_reason, warning = False, "mode_off", None
+    elif not has_identity:
+        enabled, skipped_reason, warning = False, "empty_author", "dedupe_disabled_empty_author"
+    else:
+        enabled, skipped_reason, warning = True, None, None
+
     author_matches: List[Dict[str, Any]] = []
     same_text_matches: List[Dict[str, Any]] = []
-    for c in comments:
-        c_author = normalize_comment_text(str(c.get("author") or ""))
-        if not (author_key and c_author and author_key in c_author.lower()):
-            continue
-        author_matches.append(c)
-        c_raw = normalize_comment_text(str(c.get("raw_text") or ""))
-        if _comment_text_matches(str(c.get("text") or ""), target_text) or (c_raw and _comment_text_matches(c_raw, target_text)):
-            same_text_matches.append(c)
-    matched = author_matches[0] if (mode == "any" and author_matches) else (same_text_matches[0] if (mode == "same-text" and same_text_matches) else None)
-    return {
-        "mode": mode, "author": author_substr,
-        "author_matches_count": len(author_matches), "same_text_matches_count": len(same_text_matches),
+    if has_identity:
+        for c in comments:
+            if not _author_matches_comment(
+                c,
+                author_substr=author_norm,
+                author_uid=want_uid,
+                author_sec_uid=want_sec_uid,
+            ):
+                continue
+            author_matches.append(c)
+            c_raw = normalize_comment_text(str(c.get("raw_text") or ""))
+            if _comment_text_matches(str(c.get("text") or ""), target_text) or (c_raw and _comment_text_matches(c_raw, target_text)):
+                same_text_matches.append(c)
+
+    matched = (
+        author_matches[0]
+        if (enabled and mode == "any" and author_matches)
+        else (same_text_matches[0] if (enabled and mode == "same-text" and same_text_matches) else None)
+    )
+    out: Dict[str, Any] = {
+        "mode": mode,
+        "author": author_substr,
+        "enabled": enabled,
+        "skipped_reason": skipped_reason,
+        "warning": warning,
+        "author_matches_count": len(author_matches),
+        "same_text_matches_count": len(same_text_matches),
         "duplicate": matched is not None,
         "matched_comment": {
-            "cid": str(matched.get("cid") or ""), "author": str(matched.get("author") or ""),
-            "text": str(matched.get("text") or "")[:120], "source": str(matched.get("source") or ""),
+            "cid": str(matched.get("cid") or ""),
+            "author": str(matched.get("author") or ""),
+            "text": str(matched.get("text") or "")[:120],
+            "source": str(matched.get("source") or ""),
         } if matched else None,
     }
+    if want_uid:
+        out["author_uid"] = want_uid
+    if want_sec_uid:
+        out["author_sec_uid"] = want_sec_uid
+    return out
 
 
 def resolve_comment_ledger_key(aweme_id: str, reply_to: str = "", target_cid: str = "") -> Tuple[str, str]:
@@ -706,9 +815,14 @@ class CommentNetworkCapture:
                     continue
                 if cid:
                     seen.add(cid)
+                user = c.get("user") or {}
+                raw_uid = str(user.get("uid") or "").strip()
+                sec_uid = str(user.get("sec_uid") or user.get("secUid") or "").strip()
                 out.append({
                     "cid": cid, "reply_id": rid, "reply_to_reply_id": r2r,
-                    "author": ((c.get("user") or {}).get("nickname") or "").strip(),
+                    "author": (user.get("nickname") or "").strip(),
+                    "author_uid": "" if raw_uid == "0" else raw_uid,
+                    "author_sec_uid": sec_uid,
                     "text": (c.get("text") or "").strip()[:300],
                     "user_digged": c.get("user_digged"), "digg_count": c.get("digg_count"),
                     "source": "xhr_reply",

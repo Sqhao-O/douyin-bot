@@ -1579,10 +1579,27 @@ class TestDouyinBrowseWorkflows(unittest.TestCase):
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             parser.parse_args(["follow", "MS4wLjABAAAA_test", "--send", "--dry-run"])
 
-        # engage --type article accepted
+        # engage --type article accepted; default --dedupe is same-text and --author help uses DOUYIN_BOT_SELF_NICKNAME
         ns7 = parser.parse_args(["engage", "7000000000000000001", "--type", "article", "--like"])
         self.assertEqual(ns7.type, "article")
         self.assertTrue(ns7.like)
+        self.assertEqual(ns7.dedupe, "same-text")
+        ns7_any = parser.parse_args(["engage", "7000000000000000001", "--comment", "hi", "--dedupe", "any"])
+        self.assertEqual(ns7_any.dedupe, "any")
+        eng_help = sub.choices["engage"].format_help()
+        self.assertIn("DOUYIN_BOT_SELF_NICKNAME", eng_help)
+        self.assertNotIn("DOUYIN_SELF_NICKNAME", eng_help)
+
+        # run_engage defaults sub-comment dedupe to "same-text" when omitted from Namespace
+        seen_dedupes = []
+        with mock.patch.object(dbrowse.dc, "run_comment", side_effect=lambda ns: seen_dedupes.append(ns.dedupe) or ({"ok": True, "dry_run": True}, 0)):
+            eng_res, eng_code = dbrowse.run_engage(argparse.Namespace(
+                target="7000000000000000001", like=False, favorite=False, comment="默认查重测试",
+                task_id="", type="auto", author="示例账号", send=False, dry_run=True,
+            ))
+        self.assertEqual(eng_code, 0)
+        self.assertTrue(eng_res["ok"])
+        self.assertEqual(seen_dedupes, ["same-text"])
 
         # feed --browse / --dwell / --timeout / --heartbeat defaults and overrides
         ns_feed_def = parser.parse_args(["feed"])

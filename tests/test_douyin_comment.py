@@ -542,9 +542,13 @@ class TestMockedRunCommentEndToEnd(unittest.TestCase):
             "click_point": {"x": 240.0, "y": 387.0, "offset_x": 80.0},
             "occlusion": {"ok": True, "inside": True, "in_header": False},
         }
-        snap_empty = {"xhr_total": 3, "dom_item_count": 3, "header_count": 3, "audit_reliable": True, "comments": [], "dom_items": []}
+        snap_empty = {
+            "xhr_total": 0, "has_more": False, "exhaustive": True,
+            "dom_item_count": 0, "header_count": 0, "audit_reliable": True, "comments": [], "dom_items": [],
+        }
         snap_after_ok = {
-            "xhr_total": 4, "dom_item_count": 4, "header_count": 4, "audit_reliable": True,
+            "xhr_total": 1, "has_more": False, "exhaustive": True,
+            "dom_item_count": 1, "header_count": 1, "audit_reliable": True,
             "comments": [{"cid": "772999111", "author": "示例账号🐙", "text": "真发测试通过🐙", "source": "dom"}],
             "dom_items": [{"cid": "", "author": "示例账号🐙", "text": "真发测试通过🐙", "source": "dom"}],
         }
@@ -568,7 +572,7 @@ class TestMockedRunCommentEndToEnd(unittest.TestCase):
              mock.patch.object(dc.time, "time", side_effect=[100.0 + i * 0.6 for i in range(40)]), \
              mock.patch.object(dc, "park_work_and_refocus_chat", return_value={"parked": True, "closed_extra_tabs": 0, "chat_refocused": True}):
             res_unk, code_unk = dc.run_comment(
-                _make_args(target_opt="7000000000000000003", text_opt="真发测试通过🐙", send=True, task_id="t_flow"),
+                _make_args(target_opt="7000000000000000003", text_opt="真发测试通过🐙", author="示例账号", send=True, task_id="t_flow"),
                 db_path=self.db_path,
                 send_env_file=self.env_file,
             )
@@ -579,7 +583,7 @@ class TestMockedRunCommentEndToEnd(unittest.TestCase):
         self.assertEqual(row_unk["status"], da.STATUS_UNKNOWN_NEED_AUDIT)
         self.assertEqual(row_unk["attempt_count"], 1)
 
-        # Case B: Audit-retry with unreliable audit -> MUST REFUSE (exit 5), row stays UNKNOWN_NEED_AUDIT
+        # Case B: Audit-retry with unreliable audit -> MUST REFUSE (exit 6), row stays UNKNOWN_NEED_AUDIT
         snap_unreliable = {**snap_empty, "audit_reliable": False}
         with mock.patch.object(dc, "get_work_tab", return_value={"id": "WORK_TID_1", "url": "about:blank", "webSocketDebuggerUrl": "ws://mock"}), \
              mock.patch.object(dc, "CDPClient", return_value=fake_cdp), \
@@ -598,12 +602,13 @@ class TestMockedRunCommentEndToEnd(unittest.TestCase):
              mock.patch.object(dc.time, "sleep", return_value=None), \
              mock.patch.object(dc, "park_work_and_refocus_chat", return_value={"parked": True, "closed_extra_tabs": 0, "chat_refocused": True}):
             res_refuse, code_refuse = dc.run_comment(
-                _make_args(target_opt="7000000000000000003", text_opt="真发测试通过🐙", send=True, task_id="t_flow", audit_retry=True),
+                _make_args(target_opt="7000000000000000003", text_opt="真发测试通过🐙", author="示例账号", send=True, task_id="t_flow", audit_retry=True),
                 db_path=self.db_path,
                 send_env_file=self.env_file,
             )
-        self.assertEqual(code_refuse, dc.EXIT_BLOCKED_GATE)
+        self.assertEqual(code_refuse, dc.EXIT_UNKNOWN_AUDIT)
         self.assertEqual(res_refuse["error"], "audit_not_reliable_refuse_retry")
+        self.assertEqual(da.get_action("t_flow", "7000000000000000003", "comment", db_path=self.db_path)["status"], da.STATUS_UNKNOWN_NEED_AUDIT)
 
         # Case C: Audit-retry with reliable absent audit + dual-verified publish -> CONFIRMED(cid) on attempt 2!
         def _fake_collect(net_self, cdp_obj, include_unfinished_publish=False):
@@ -632,7 +637,7 @@ class TestMockedRunCommentEndToEnd(unittest.TestCase):
              mock.patch.object(dc.time, "sleep", return_value=None), \
              mock.patch.object(dc, "park_work_and_refocus_chat", return_value={"parked": True, "closed_extra_tabs": 0, "chat_refocused": True}):
             res_ok, code_ok = dc.run_comment(
-                _make_args(target_opt="7000000000000000003", text_opt="真发测试通过🐙", send=True, task_id="t_flow", audit_retry=True),
+                _make_args(target_opt="7000000000000000003", text_opt="真发测试通过🐙", author="示例账号", send=True, task_id="t_flow", audit_retry=True),
                 db_path=self.db_path,
                 send_env_file=self.env_file,
             )
@@ -1753,6 +1758,565 @@ class TestIssue1HotVideoReceiptRecoveryAndInsertIds(unittest.TestCase):
         self.assertEqual(res_unk["diag_screenshot"], str(self.tmp / "diag_issue1.jpg"))
         self.assertEqual(res_unk["diag_bytes"], 23456)
         self.assertEqual(res_unk["diag_hint"]["aweme_id"], aweme_id)
+
+
+class TestIssue16CommentDedupeAndAudit(unittest.TestCase):
+    """Issue #16: default --dedupe same-text, exact author/uid matching, empty-author warning & exhaustive hot-post audit."""
+
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.tmp = Path(self.tmpdir.name)
+        self.db_path = self.tmp / "state.db"
+        _init_temp_state_db(self.db_path)
+        self.env_file = self.tmp / "send.env"
+        self.env_file.write_text("DOUYIN_BOT_ALLOW_SEND=1\n", encoding="utf-8")
+
+    def tearDown(self):
+        self.tmpdir.cleanup()
+
+    def _make_fake_cdp(self, url: str = "https://www.douyin.com/video/7000000000000000003"):
+        fake = mock.MagicMock()
+        fake.target_id = "WORK_ISSUE16"
+        fake.events = []
+        fake.eval_js.side_effect = lambda expr, **kw: url if "location.href" in expr else True
+        fake.capture_jpeg.return_value = {"path": str(self.tmp / "dry16.jpg"), "bytes": 4096}
+        return fake
+
+    def test_default_dedupe_mode_is_same_text_in_cli_and_helper(self):
+        parser = argparse.ArgumentParser()
+        dc.add_comment_arguments(parser)
+        parsed = parser.parse_args(["7000000000000000003", "第二条不同评论"])
+        self.assertEqual(parsed.dedupe, "same-text")
+
+        # Helper default mode is also "same-text"
+        comments = [
+            {"cid": "7000000000000000801", "author": "示例账号🐙", "text": "第一条评论", "source": "xhr"},
+        ]
+        res_diff = dc.check_duplicate_comments(comments, "示例账号", "第二条不同评论")
+        self.assertEqual(res_diff["mode"], "same-text")
+        self.assertTrue(res_diff["enabled"])
+        self.assertIsNone(res_diff["skipped_reason"])
+        self.assertFalse(res_diff["duplicate"])
+
+        res_same = dc.check_duplicate_comments(comments, "示例账号", "第一条评论")
+        self.assertTrue(res_same["duplicate"])
+        self.assertEqual(res_same["matched_comment"]["cid"], "7000000000000000801")
+
+        # Explicit --dedupe any still works
+        parsed_any = parser.parse_args(["7000000000000000003", "第二条不同评论", "--dedupe", "any"])
+        self.assertEqual(parsed_any.dedupe, "any")
+
+    def test_exact_author_matching_blocks_substring_false_positives_and_keeps_trailing_emoji(self):
+        # "小星" MUST NEVER match "小星辰", "爱看小星", "小星2", "小星_1", or "小星_"
+        strangers = [
+            {"cid": "7000000000000000811", "author": "小星辰", "text": "同一条评论文案", "source": "xhr"},
+            {"cid": "7000000000000000812", "author": "爱看小星", "text": "同一条评论文案", "source": "xhr"},
+            {"cid": "7000000000000000813", "author": "小星2", "text": "同一条评论文案", "source": "xhr"},
+            {"cid": "7000000000000000814", "author": "小星2✨", "text": "同一条评论文案", "source": "xhr"},
+            {"cid": "7000000000000000815", "author": "小星_bot", "text": "同一条评论文案", "source": "xhr"},
+            {"cid": "7000000000000000816", "author": "✨小星", "text": "同一条评论文案", "source": "xhr"},
+        ]
+        for mode in ("any", "same-text"):
+            res = dc.check_duplicate_comments(strangers, "小星", "同一条评论文案", mode=mode)
+            self.assertFalse(res["duplicate"], msg=f"mode={mode} falsely matched stranger")
+            self.assertEqual(res["author_matches_count"], 0)
+
+        # Trailing decorative emojis / case-insensitive / whitespace trimming MUST still match
+        positive_cases = [
+            ("示例账号", "示例账号🐙"),
+            ("示例账号", "示例账号"),
+            ("示例账号", "  示例账号 🐙✨ "),
+            ("示例账号🐙", "示例账号"),
+            ("Alice", "alice✨"),
+            ("Alice", "ALICE"),
+            ("小星", "小星⭐"),
+        ]
+        for caller_author, comment_author in positive_cases:
+            c_list = [{"cid": "7000000000000000820", "author": comment_author, "text": "测试文案", "source": "xhr"}]
+            res = dc.check_duplicate_comments(c_list, caller_author, "测试文案", mode="same-text")
+            self.assertTrue(res["duplicate"], msg=f"Expected {caller_author!r} to match {comment_author!r}")
+
+        # Different explicit trailing emojis MUST NOT cross-match
+        diff_emoji = [{"cid": "7000000000000000821", "author": "示例账号🐱", "text": "测试文案", "source": "xhr"}]
+        self.assertFalse(dc.check_duplicate_comments(diff_emoji, "示例账号🐙", "测试文案", mode="any")["duplicate"])
+
+    def test_exact_uid_and_sec_uid_matching_overrides_nickname_changes_and_impostors(self):
+        comments = [
+            {
+                "cid": "7000000000000000831",
+                "author": "已改名的新昵称",
+                "author_uid": "900001",
+                "author_sec_uid": "MS4wLjABAAAA_self_sec",
+                "text": "之前发过的评论",
+                "source": "xhr",
+            },
+            {
+                "cid": "7000000000000000832",
+                "author": "示例账号",
+                "author_uid": "900999",
+                "author_sec_uid": "MS4wLjABAAAA_stranger_sec",
+                "text": "撞名路人的评论",
+                "source": "xhr",
+            },
+        ]
+        # 1. Exact author_uid matches even though nickname changed completely
+        by_uid = dc.check_duplicate_comments(
+            comments, author_substr="旧昵称", target_text="之前发过的评论", mode="same-text", author_uid="900001"
+        )
+        self.assertTrue(by_uid["duplicate"])
+        self.assertEqual(by_uid["matched_comment"]["cid"], "7000000000000000831")
+
+        # 2. Exact author_sec_uid matches even with empty nickname
+        by_sec = dc.check_duplicate_comments(
+            comments, author_substr="", target_text="之前发过的评论", mode="same-text", author_sec_uid="MS4wLjABAAAA_self_sec"
+        )
+        self.assertTrue(by_sec["enabled"])
+        self.assertTrue(by_sec["duplicate"])
+        self.assertEqual(by_sec["matched_comment"]["cid"], "7000000000000000831")
+
+        # 3. Authoritative UID mismatch rejects stranger who has identical nickname
+        impostor = dc.check_duplicate_comments(
+            comments, author_substr="示例账号", target_text="撞名路人的评论", mode="same-text", author_uid="900001"
+        )
+        self.assertFalse(impostor["duplicate"])
+        self.assertEqual(impostor["author_matches_count"], 1)  # only cid 831 matched uid 900001
+
+    def test_empty_author_and_mode_off_explicit_status_and_warning(self):
+        comments = [{"cid": "7000000000000000841", "author": "示例账号", "text": "你好", "source": "xhr"}]
+        empty_res = dc.check_duplicate_comments(comments, "", "你好", mode="same-text")
+        self.assertFalse(empty_res["duplicate"])
+        self.assertFalse(empty_res["enabled"])
+        self.assertEqual(empty_res["skipped_reason"], "empty_author")
+        self.assertEqual(empty_res["warning"], "dedupe_disabled_empty_author")
+
+        ws_res = dc.check_duplicate_comments(comments, "   \t ", "你好", mode="any")
+        self.assertFalse(ws_res["enabled"])
+        self.assertEqual(ws_res["skipped_reason"], "empty_author")
+        self.assertEqual(ws_res["warning"], "dedupe_disabled_empty_author")
+
+        off_res = dc.check_duplicate_comments(comments, "示例账号", "你好", mode="off")
+        self.assertFalse(off_res["duplicate"])
+        self.assertFalse(off_res["enabled"])
+        self.assertEqual(off_res["skipped_reason"], "mode_off")
+        self.assertIsNone(off_res["warning"])
+
+        # Dry-run with empty --author surfaces warning in both payload and stderr
+        aweme_id = "7000000000000000003"
+        fake_cdp = self._make_fake_cdp(f"https://www.douyin.com/video/{aweme_id}")
+        loc = {
+            "found": True, "idx": 0, "tier": 3, "tier_label": "#comment-input-container",
+            "click_point": {"x": 240.0, "y": 387.0, "offset_x": 80.0},
+            "occlusion": {"ok": True, "inside": True, "in_header": False},
+        }
+        snap = {
+            "xhr_total": 1, "has_more": False, "exhaustive": True,
+            "dom_item_count": 1, "header_count": 1, "audit_reliable": True, "comments": comments, "dom_items": [],
+        }
+        import io as _io
+        import contextlib as _ctxlib
+        stderr_buf = _io.StringIO()
+        with _ctxlib.redirect_stderr(stderr_buf), \
+             mock.patch.object(dc, "get_work_tab", return_value={"id": "WORK_ISSUE16", "url": "about:blank", "webSocketDebuggerUrl": "ws://mock"}), \
+             mock.patch.object(dc, "CDPClient", return_value=fake_cdp), \
+             mock.patch.object(dc, "check_safety", return_value={"has_login_cookie": True, "captcha_detected": False, "login_expired": False, "unavailable": False, "url": f"https://www.douyin.com/video/{aweme_id}"}), \
+             mock.patch.object(dc, "read_and_stop_playback", return_value={"actions": [], "after": {"all_media_paused": True}}), \
+             mock.patch.object(dc, "detect_page_type", return_value="video"), \
+             mock.patch.object(dc, "expand_comment_section", return_value={"action": "video_comment_section"}), \
+             mock.patch.object(dc, "check_comment_restriction", return_value={"restricted": False}), \
+             mock.patch.object(dc, "read_comments_snapshot", return_value=snap), \
+             mock.patch.object(dc, "locate_and_prepare_input_box", return_value=loc), \
+             mock.patch.object(dc, "click_and_wait_three_signals", return_value={"ready": True, "attempts": 1, "ready_ms": 100.0, "focus_class": True, "draft_mounted": True, "active_focused": True}), \
+             mock.patch.object(dc, "read_draft_signals", side_effect=[
+                 {"exists": True, "focus_class": True, "draft_mounted": True, "active_focused": True, "draft_text": ""},
+                 {"exists": True, "focus_class": True, "draft_mounted": True, "active_focused": True, "draft_text": "空昵称告警测试"},
+             ]), \
+             mock.patch.object(dc, "clear_draft_editor", return_value=True), \
+             mock.patch.object(dc.time, "sleep", return_value=None), \
+             mock.patch.object(dc, "park_work_and_refocus_chat", return_value={"parked": True, "closed_extra_tabs": 0, "chat_refocused": True}):
+            res, code = dc.run_comment(
+                _make_args(target_opt=aweme_id, text_opt="空昵称告警测试", author="", screenshot="none"),
+                db_path=self.db_path,
+                send_env_file=self.env_file,
+            )
+        self.assertEqual(code, dc.EXIT_OK)
+        self.assertFalse(res["dedupe"]["enabled"])
+        self.assertEqual(res["dedupe"]["skipped_reason"], "empty_author")
+        self.assertEqual(res["dedupe"]["warning"], "dedupe_disabled_empty_author")
+        self.assertEqual(res["warning"], "dedupe_disabled_empty_author")
+        self.assertIn("dedupe_disabled_empty_author", stderr_buf.getvalue())
+
+    def test_read_comments_snapshot_exhaustive_and_uid_extraction(self):
+        aweme_id = "7000000000000000003"
+        fake_cdp = mock.MagicMock()
+
+        def _make_xhr_items(n: int):
+            return [
+                {
+                    "cid": str(7000000000000001000 + i),
+                    "aweme_id": aweme_id,
+                    "text": f"热评第{i}条",
+                    "user": {"nickname": f"用户{i}", "uid": str(10000 + i), "sec_uid": f"MS4w_sec_{i}"},
+                }
+                for i in range(n)
+            ]
+
+        def _run_snap(comment_lists, dom_res):
+            net = dc.CommentNetworkCapture()
+            net.comment_lists.extend(comment_lists)
+            with mock.patch.object(net, "collect", return_value=None), \
+                 mock.patch("douyin_bot.features.comment.reply_modal.call_js_asset", return_value=dom_res):
+                return dc.read_comments_snapshot(fake_cdp, net, aweme_id=aweme_id, limit=30)
+
+        # 1. Hot post: xhr_total=500 with only 30 comments fetched & has_more=1 -> exhaustive=False + uids extracted
+        s_hot = _run_snap(
+            [{"status_code": 0, "total": 500, "has_more": 1, "comments": _make_xhr_items(30)}],
+            {"found_visible_list": True, "total_dom_items": 30, "empty_hint": False, "header_count": 500, "items": []},
+        )
+        self.assertTrue(s_hot["audit_reliable"])
+        self.assertTrue(s_hot["has_more"])
+        self.assertFalse(s_hot["exhaustive"])
+        self.assertEqual(s_hot["xhr_total"], 500)
+        self.assertEqual(s_hot["comments"][0]["author_uid"], "10000")
+        self.assertEqual(s_hot["comments"][0]["author_sec_uid"], "MS4w_sec_0")
+
+        # 2. Hot post where has_more=0 but xhr_total=500 > 30 fetched -> exhaustive=False
+        s_short = _run_snap(
+            [{"status_code": 0, "total": 500, "has_more": 0, "comments": _make_xhr_items(30)}],
+            {"found_visible_list": True, "total_dom_items": 30, "empty_hint": False, "header_count": 500, "items": []},
+        )
+        self.assertFalse(s_short["has_more"])
+        self.assertFalse(s_short["exhaustive"])
+
+        # 3. Small post: xhr_total=5 with all 5 fetched & has_more=0 -> exhaustive=True
+        s_small = _run_snap(
+            [{"status_code": 0, "total": 5, "has_more": 0, "comments": _make_xhr_items(5)}],
+            {"found_visible_list": True, "total_dom_items": 5, "empty_hint": False, "header_count": 5, "items": []},
+        )
+        self.assertTrue(s_small["audit_reliable"])
+        self.assertFalse(s_small["has_more"])
+        self.assertTrue(s_small["exhaustive"])
+
+        # 4. Small post with has_more=1 -> exhaustive=False
+        s_more = _run_snap(
+            [{"status_code": 0, "total": 5, "has_more": 1, "comments": _make_xhr_items(5)}],
+            {"found_visible_list": True, "total_dom_items": 5, "empty_hint": False, "header_count": 5, "items": []},
+        )
+        self.assertTrue(s_more["has_more"])
+        self.assertFalse(s_more["exhaustive"])
+
+        # 5. Explicitly 0 comments from matched XHR -> exhaustive=True
+        s_zero = _run_snap(
+            [{"status_code": 0, "total": 0, "has_more": 0, "comments": []}],
+            {"found_visible_list": True, "total_dom_items": 0, "empty_hint": True, "header_count": 0, "items": []},
+        )
+        self.assertTrue(s_zero["audit_reliable"])
+        self.assertTrue(s_zero["exhaustive"])
+
+        # 6. DOM-only partial snapshot (no matched XHR, xhr_total=None, empty_hint=False) -> exhaustive=False
+        s_dom_partial = _run_snap(
+            [],
+            {"found_visible_list": True, "total_dom_items": 12, "empty_hint": False, "header_count": None, "items": [
+                {"cid": "", "author": "路人", "text": "一条DOM评论", "source": "dom"}
+            ]},
+        )
+        self.assertTrue(s_dom_partial["audit_reliable"])
+        self.assertIsNone(s_dom_partial["xhr_total"])
+        self.assertFalse(s_dom_partial["exhaustive"])
+
+        # 7. DOM-only empty list (empty_hint=True, no conflicting header) -> exhaustive=True
+        s_dom_empty = _run_snap(
+            [],
+            {"found_visible_list": True, "total_dom_items": 0, "empty_hint": True, "header_count": 0, "items": []},
+        )
+        self.assertTrue(s_dom_empty["audit_reliable"])
+        self.assertTrue(s_dom_empty["exhaustive"])
+
+        # 8. DOM-only empty_hint=True but conflicting header_count=500 -> exhaustive=False
+        s_dom_conflict = _run_snap(
+            [],
+            {"found_visible_list": True, "total_dom_items": 5, "empty_hint": True, "header_count": 500, "items": []},
+        )
+        self.assertFalse(s_dom_conflict["exhaustive"])
+
+    def test_audit_retry_refuses_empty_author_and_non_exhaustive_hot_post_and_allows_exhaustive(self):
+        aweme_id = "7000000000000000003"
+        loc = {
+            "found": True, "idx": 0, "tier": 3, "tier_label": "#comment-input-container",
+            "click_point": {"x": 240.0, "y": 387.0, "offset_x": 80.0},
+            "occlusion": {"ok": True, "inside": True, "in_header": False},
+        }
+        # Seed UNKNOWN_NEED_AUDIT row WITHOUT cid
+        da.claim("t_audit16", aweme_id, "comment", db_path=self.db_path)
+        da.mark("t_audit16", aweme_id, "comment", da.STATUS_UNKNOWN_NEED_AUDIT, detail="no_receipt", db_path=self.db_path)
+
+        def _run_audit_case(snap_obj, *, author: str, send_ok_mock=False):
+            fake_cdp = self._make_fake_cdp(f"https://www.douyin.com/video/{aweme_id}")
+
+            def _fake_collect(net_self, cdp_obj, include_unfinished_publish=False):
+                if send_ok_mock and cdp_obj.dispatch_key.called and not net_self.publish_responses:
+                    net_self.publish_responses.append({
+                        "http_status": 200, "status_code": 0, "status_msg": "", "cid": "7000000000000000899",
+                        "aweme_id": aweme_id, "is_captcha_error": False, "parse_ok": True,
+                    })
+
+            snap_after = {
+                **snap_obj,
+                "dom_items": [{"cid": "7000000000000000899", "author": "示例账号", "text": "补发测试评论", "source": "dom_fiber"}],
+            }
+            snap_side = [snap_obj, snap_after, snap_after] if send_ok_mock else [snap_obj]
+            with mock.patch.object(dc, "get_work_tab", return_value={"id": "WORK_ISSUE16", "url": "about:blank", "webSocketDebuggerUrl": "ws://mock"}), \
+                 mock.patch.object(dc, "CDPClient", return_value=fake_cdp), \
+                 mock.patch.object(dc, "check_safety", return_value={"has_login_cookie": True, "captcha_detected": False, "login_expired": False, "unavailable": False, "url": f"https://www.douyin.com/video/{aweme_id}"}), \
+                 mock.patch.object(dc, "read_and_stop_playback", return_value={"actions": [], "after": {"all_media_paused": True}}), \
+                 mock.patch.object(dc, "detect_page_type", return_value="video"), \
+                 mock.patch.object(dc, "expand_comment_section", return_value={"action": "video_comment_section"}), \
+                 mock.patch.object(dc, "check_comment_restriction", return_value={"restricted": False}), \
+                 mock.patch.object(dc, "read_comments_snapshot", side_effect=snap_side), \
+                 mock.patch.object(dc, "locate_and_prepare_input_box", return_value=loc), \
+                 mock.patch.object(dc, "click_and_wait_three_signals", return_value={"ready": True, "attempts": 1, "ready_ms": 100.0, "focus_class": True, "draft_mounted": True, "active_focused": True}), \
+                 mock.patch.object(dc, "read_draft_signals", side_effect=[
+                     {"exists": True, "focus_class": True, "draft_mounted": True, "active_focused": True, "draft_text": ""},
+                     {"exists": True, "focus_class": True, "draft_mounted": True, "active_focused": True, "draft_text": "补发测试评论"},
+                     {"exists": True, "focus_class": True, "draft_mounted": True, "active_focused": True, "draft_text": "补发测试评论"},
+                 ]), \
+                 mock.patch.object(dc.CommentNetworkCapture, "collect", _fake_collect), \
+                 mock.patch.object(dc, "verify_comment_by_insert_ids", return_value={"attempted": True, "ok": True, "http_status": 200, "status_code": 0, "matched": True}), \
+                 mock.patch.object(dc.time, "sleep", return_value=None), \
+                 mock.patch.object(dc, "park_work_and_refocus_chat", return_value={"parked": True, "closed_extra_tabs": 0, "chat_refocused": True}):
+                res, code = dc.run_comment(
+                    _make_args(target_opt=aweme_id, text_opt="补发测试评论", author=author, send=True, task_id="t_audit16", audit_retry=True),
+                    db_path=self.db_path,
+                    send_env_file=self.env_file,
+                )
+            return res, code, fake_cdp
+
+        # Case 1: Empty --author without cid (even on exhaustive snapshot!) -> MUST REFUSE (exit 6)
+        snap_small_5 = {
+            "xhr_total": 5, "has_more": False, "exhaustive": True,
+            "dom_item_count": 5, "header_count": 5, "audit_reliable": True,
+            "comments": [{"cid": f"700000000000000110{i}", "author": f"路人{i}", "text": f"评论{i}", "source": "xhr"} for i in range(5)],
+            "dom_items": [],
+        }
+        res_empty, code_empty, cdp_empty = _run_audit_case(snap_small_5, author="")
+        self.assertEqual(code_empty, dc.EXIT_UNKNOWN_AUDIT)
+        self.assertEqual(res_empty["error"], "audit_not_reliable_refuse_retry")
+        self.assertIn("empty_author", res_empty["audit_refusal_reasons"])
+        cdp_empty.dispatch_key.assert_not_called()
+        self.assertEqual(da.get_action("t_audit16", aweme_id, "comment", db_path=self.db_path)["status"], da.STATUS_UNKNOWN_NEED_AUDIT)
+
+        # Case 2: Hot post (xhr_total=500, only 30 fetched, exhaustive=False) -> MUST REFUSE (exit 6)
+        snap_hot_500 = {
+            "xhr_total": 500, "has_more": True, "exhaustive": False,
+            "dom_item_count": 30, "header_count": 500, "audit_reliable": True,
+            "comments": [{"cid": f"70000000000000012{i:02d}", "author": f"热评用户{i}", "text": f"热评{i}", "source": "xhr"} for i in range(30)],
+            "dom_items": [],
+        }
+        res_hot, code_hot, cdp_hot = _run_audit_case(snap_hot_500, author="示例账号")
+        self.assertEqual(code_hot, dc.EXIT_UNKNOWN_AUDIT)
+        self.assertEqual(res_hot["error"], "audit_not_reliable_refuse_retry")
+        self.assertIn("snapshot_not_exhaustive", res_hot["audit_refusal_reasons"])
+        cdp_hot.dispatch_key.assert_not_called()
+        self.assertEqual(da.get_action("t_audit16", aweme_id, "comment", db_path=self.db_path)["status"], da.STATUS_UNKNOWN_NEED_AUDIT)
+
+        # Case 3: DOM-only partial snapshot (xhr_total=None, exhaustive=False) -> MUST REFUSE (exit 6)
+        snap_dom_only = {
+            "xhr_total": None, "has_more": False, "exhaustive": False,
+            "dom_item_count": 10, "header_count": None, "audit_reliable": True,
+            "comments": [{"cid": "", "author": "路人甲", "text": "DOM评论", "source": "dom"}],
+            "dom_items": [],
+        }
+        res_dom, code_dom, cdp_dom = _run_audit_case(snap_dom_only, author="示例账号")
+        self.assertEqual(code_dom, dc.EXIT_UNKNOWN_AUDIT)
+        self.assertEqual(res_dom["error"], "audit_not_reliable_refuse_retry")
+        cdp_dom.dispatch_key.assert_not_called()
+
+        # Case 4: Small post (xhr_total=5, all 5 fetched, has_more=False, exhaustive=True) + known author -> releases & retries!
+        res_ok, code_ok, cdp_ok = _run_audit_case(snap_small_5, author="示例账号", send_ok_mock=True)
+        self.assertEqual(code_ok, dc.EXIT_OK)
+        self.assertEqual(res_ok["cid"], "7000000000000000899")
+        cdp_ok.dispatch_key.assert_called_once()
+        row = da.get_action("t_audit16", aweme_id, "comment", db_path=self.db_path)
+        self.assertEqual(row["status"], da.STATUS_CONFIRMED)
+        self.assertEqual(row["attempt_count"], 2)
+
+    def test_audit_retry_with_cid_uses_o1_insert_ids_even_on_hot_post(self):
+        aweme_id = "7000000000000000003"
+        known_cid = "7000000000000000950"
+        snap_hot_500 = {
+            "xhr_total": 500, "has_more": True, "exhaustive": False,
+            "dom_item_count": 30, "header_count": 500, "audit_reliable": True,
+            "comments": [{"cid": "7000000000000000101", "author": "热评用户", "text": "热评", "source": "xhr"}],
+            "dom_items": [],
+        }
+        loc = {
+            "found": True, "idx": 0, "tier": 3, "tier_label": "#comment-input-container",
+            "click_point": {"x": 240.0, "y": 387.0, "offset_x": 80.0},
+            "occlusion": {"ok": True, "inside": True, "in_header": False},
+        }
+
+        # Part A: Ledger has cid + insert_ids matched=True -> CONFIRMED(cid) immediately without re-posting even on hot post & empty author!
+        da.claim("t_cid_hit", aweme_id, "comment", db_path=self.db_path)
+        da.mark("t_cid_hit", aweme_id, "comment", da.STATUS_UNKNOWN_NEED_AUDIT, cid=known_cid, detail="pending_audit", db_path=self.db_path)
+        fake_cdp_hit = self._make_fake_cdp(f"https://www.douyin.com/video/{aweme_id}")
+        with mock.patch.object(dc, "get_work_tab", return_value={"id": "WORK_ISSUE16", "url": "about:blank", "webSocketDebuggerUrl": "ws://mock"}), \
+             mock.patch.object(dc, "CDPClient", return_value=fake_cdp_hit), \
+             mock.patch.object(dc, "check_safety", return_value={"has_login_cookie": True, "captcha_detected": False, "login_expired": False, "unavailable": False, "url": f"https://www.douyin.com/video/{aweme_id}"}), \
+             mock.patch.object(dc, "read_and_stop_playback", return_value={"actions": [], "after": {"all_media_paused": True}}), \
+             mock.patch.object(dc, "detect_page_type", return_value="video"), \
+             mock.patch.object(dc, "expand_comment_section", return_value={"action": "video_comment_section"}), \
+             mock.patch.object(dc, "check_comment_restriction", return_value={"restricted": False}), \
+             mock.patch.object(dc, "read_comments_snapshot", return_value=snap_hot_500), \
+             mock.patch.object(dc, "verify_comment_by_insert_ids", return_value={"attempted": True, "ok": True, "http_status": 200, "status_code": 0, "matched": True, "matched_index": 0}) as m_ins_hit, \
+             mock.patch.object(dc.time, "sleep", return_value=None), \
+             mock.patch.object(dc, "park_work_and_refocus_chat", return_value={"parked": True, "closed_extra_tabs": 0, "chat_refocused": True}):
+            res_hit, code_hit = dc.run_comment(
+                _make_args(target_opt=aweme_id, text_opt="热评带cid审计", author="", send=True, task_id="t_cid_hit", audit_retry=True),
+                db_path=self.db_path,
+                send_env_file=self.env_file,
+            )
+        self.assertEqual(code_hit, dc.EXIT_OK)
+        self.assertTrue(res_hit["skipped"])
+        self.assertFalse(res_hit["sent"])
+        self.assertEqual(res_hit["cid"], known_cid)
+        m_ins_hit.assert_called_once()
+        fake_cdp_hit.dispatch_key.assert_not_called()
+        self.assertEqual(da.get_action("t_cid_hit", aweme_id, "comment", db_path=self.db_path)["status"], da.STATUS_CONFIRMED)
+
+        # Part B: Ledger has cid + insert_ids ok=True & matched=False -> confirmed absent on hot post, releases & retries!
+        da.claim("t_cid_miss", aweme_id, "comment", db_path=self.db_path)
+        da.mark("t_cid_miss", aweme_id, "comment", da.STATUS_UNKNOWN_NEED_AUDIT, cid=known_cid, detail="pending_audit", db_path=self.db_path)
+        fake_cdp_miss = self._make_fake_cdp(f"https://www.douyin.com/video/{aweme_id}")
+
+        def _fake_collect_retry(net_self, cdp_obj, include_unfinished_publish=False):
+            if cdp_obj.dispatch_key.called and not net_self.publish_responses:
+                net_self.publish_responses.append({
+                    "http_status": 200, "status_code": 0, "status_msg": "", "cid": "7000000000000000951",
+                    "aweme_id": aweme_id, "is_captcha_error": False, "parse_ok": True,
+                })
+
+        snap_after_miss = {
+            **snap_hot_500,
+            "dom_items": [{"cid": "7000000000000000951", "author": "示例账号", "text": "热评带cid补发", "source": "dom_fiber"}],
+        }
+        with mock.patch.object(dc, "get_work_tab", return_value={"id": "WORK_ISSUE16", "url": "about:blank", "webSocketDebuggerUrl": "ws://mock"}), \
+             mock.patch.object(dc, "CDPClient", return_value=fake_cdp_miss), \
+             mock.patch.object(dc, "check_safety", return_value={"has_login_cookie": True, "captcha_detected": False, "login_expired": False, "unavailable": False, "url": f"https://www.douyin.com/video/{aweme_id}"}), \
+             mock.patch.object(dc, "read_and_stop_playback", return_value={"actions": [], "after": {"all_media_paused": True}}), \
+             mock.patch.object(dc, "detect_page_type", return_value="video"), \
+             mock.patch.object(dc, "expand_comment_section", return_value={"action": "video_comment_section"}), \
+             mock.patch.object(dc, "check_comment_restriction", return_value={"restricted": False}), \
+             mock.patch.object(dc, "read_comments_snapshot", side_effect=[snap_hot_500, snap_after_miss, snap_after_miss]), \
+             mock.patch.object(dc, "locate_and_prepare_input_box", return_value=loc), \
+             mock.patch.object(dc, "click_and_wait_three_signals", return_value={"ready": True, "attempts": 1, "ready_ms": 100.0, "focus_class": True, "draft_mounted": True, "active_focused": True}), \
+             mock.patch.object(dc, "read_draft_signals", side_effect=[
+                 {"exists": True, "focus_class": True, "draft_mounted": True, "active_focused": True, "draft_text": ""},
+                 {"exists": True, "focus_class": True, "draft_mounted": True, "active_focused": True, "draft_text": "热评带cid补发"},
+                 {"exists": True, "focus_class": True, "draft_mounted": True, "active_focused": True, "draft_text": "热评带cid补发"},
+             ]), \
+             mock.patch.object(dc.CommentNetworkCapture, "collect", _fake_collect_retry), \
+             mock.patch.object(dc, "verify_comment_by_insert_ids", side_effect=[
+                 {"attempted": True, "ok": True, "http_status": 200, "status_code": 0, "matched": False, "matched_index": -1},
+                 {"attempted": True, "ok": True, "http_status": 200, "status_code": 0, "matched": True, "matched_index": 0},
+             ]) as m_ins_miss, \
+             mock.patch.object(dc.time, "sleep", return_value=None), \
+             mock.patch.object(dc, "park_work_and_refocus_chat", return_value={"parked": True, "closed_extra_tabs": 0, "chat_refocused": True}):
+            res_miss, code_miss = dc.run_comment(
+                _make_args(target_opt=aweme_id, text_opt="热评带cid补发", author="示例账号", send=True, task_id="t_cid_miss", audit_retry=True),
+                db_path=self.db_path,
+                send_env_file=self.env_file,
+            )
+        self.assertEqual(code_miss, dc.EXIT_OK)
+        self.assertEqual(res_miss["cid"], "7000000000000000951")
+        self.assertEqual(m_ins_miss.call_count, 2)
+        fake_cdp_miss.dispatch_key.assert_called_once()
+        self.assertEqual(da.get_action("t_cid_miss", aweme_id, "comment", db_path=self.db_path)["status"], da.STATUS_CONFIRMED)
+
+        # Part C: Ledger has cid + insert_ids fails (ok=False) on hot post (exhaustive=False) -> refuses retry (exit 6)!
+        da.claim("t_cid_err", aweme_id, "comment", db_path=self.db_path)
+        da.mark("t_cid_err", aweme_id, "comment", da.STATUS_UNKNOWN_NEED_AUDIT, cid=known_cid, detail="pending_audit", db_path=self.db_path)
+        fake_cdp_err = self._make_fake_cdp(f"https://www.douyin.com/video/{aweme_id}")
+        with mock.patch.object(dc, "get_work_tab", return_value={"id": "WORK_ISSUE16", "url": "about:blank", "webSocketDebuggerUrl": "ws://mock"}), \
+             mock.patch.object(dc, "CDPClient", return_value=fake_cdp_err), \
+             mock.patch.object(dc, "check_safety", return_value={"has_login_cookie": True, "captcha_detected": False, "login_expired": False, "unavailable": False, "url": f"https://www.douyin.com/video/{aweme_id}"}), \
+             mock.patch.object(dc, "read_and_stop_playback", return_value={"actions": [], "after": {"all_media_paused": True}}), \
+             mock.patch.object(dc, "detect_page_type", return_value="video"), \
+             mock.patch.object(dc, "expand_comment_section", return_value={"action": "video_comment_section"}), \
+             mock.patch.object(dc, "check_comment_restriction", return_value={"restricted": False}), \
+             mock.patch.object(dc, "read_comments_snapshot", return_value=snap_hot_500), \
+             mock.patch.object(dc, "verify_comment_by_insert_ids", return_value={"attempted": True, "ok": False, "http_status": 0, "status_code": None, "matched": False, "error": "xhr_timeout"}), \
+             mock.patch.object(dc.time, "sleep", return_value=None), \
+             mock.patch.object(dc, "park_work_and_refocus_chat", return_value={"parked": True, "closed_extra_tabs": 0, "chat_refocused": True}):
+            res_err, code_err = dc.run_comment(
+                _make_args(target_opt=aweme_id, text_opt="热评带cid失败拒绝", author="示例账号", send=True, task_id="t_cid_err", audit_retry=True),
+                db_path=self.db_path,
+                send_env_file=self.env_file,
+            )
+        self.assertEqual(code_err, dc.EXIT_UNKNOWN_AUDIT)
+        self.assertEqual(res_err["error"], "audit_not_reliable_refuse_retry")
+        fake_cdp_err.dispatch_key.assert_not_called()
+        self.assertEqual(da.get_action("t_cid_err", aweme_id, "comment", db_path=self.db_path)["status"], da.STATUS_UNKNOWN_NEED_AUDIT)
+
+    def test_second_distinct_comment_on_same_video_not_skipped_with_default_dedupe(self):
+        aweme_id = "7000000000000000003"
+        fake_cdp = self._make_fake_cdp(f"https://www.douyin.com/video/{aweme_id}")
+        loc = {
+            "found": True, "idx": 0, "tier": 3, "tier_label": "#comment-input-container",
+            "click_point": {"x": 240.0, "y": 387.0, "offset_x": 80.0},
+            "occlusion": {"ok": True, "inside": True, "in_header": False},
+        }
+        snap_existing_first = {
+            "xhr_total": 1, "has_more": False, "exhaustive": True,
+            "dom_item_count": 1, "header_count": 1, "audit_reliable": True,
+            "comments": [{"cid": "7000000000000000960", "author": "示例账号🐙", "text": "第一条不同评论", "source": "xhr"}],
+            "dom_items": [{"cid": "7000000000000000960", "author": "示例账号🐙", "text": "第一条不同评论", "source": "dom_fiber"}],
+        }
+        snap_after_second = {
+            "xhr_total": 2, "has_more": False, "exhaustive": True,
+            "dom_item_count": 2, "header_count": 2, "audit_reliable": True,
+            "comments": snap_existing_first["comments"],
+            "dom_items": [
+                {"cid": "7000000000000000961", "author": "示例账号🐙", "text": "第二条全新评论", "source": "dom_fiber"},
+                *snap_existing_first["dom_items"],
+            ],
+        }
+
+        def _fake_collect_second(net_self, cdp_obj, include_unfinished_publish=False):
+            if cdp_obj.dispatch_key.called and not net_self.publish_responses:
+                net_self.publish_responses.append({
+                    "http_status": 200, "status_code": 0, "status_msg": "", "cid": "7000000000000000961",
+                    "aweme_id": aweme_id, "is_captcha_error": False, "parse_ok": True,
+                })
+
+        with mock.patch.object(dc, "get_work_tab", return_value={"id": "WORK_ISSUE16", "url": "about:blank", "webSocketDebuggerUrl": "ws://mock"}), \
+             mock.patch.object(dc, "CDPClient", return_value=fake_cdp), \
+             mock.patch.object(dc, "check_safety", return_value={"has_login_cookie": True, "captcha_detected": False, "login_expired": False, "unavailable": False, "url": f"https://www.douyin.com/video/{aweme_id}"}), \
+             mock.patch.object(dc, "read_and_stop_playback", return_value={"actions": [], "after": {"all_media_paused": True}}), \
+             mock.patch.object(dc, "detect_page_type", return_value="video"), \
+             mock.patch.object(dc, "expand_comment_section", return_value={"action": "video_comment_section"}), \
+             mock.patch.object(dc, "check_comment_restriction", return_value={"restricted": False}), \
+             mock.patch.object(dc, "read_comments_snapshot", side_effect=[snap_existing_first, snap_after_second, snap_after_second]), \
+             mock.patch.object(dc, "locate_and_prepare_input_box", return_value=loc), \
+             mock.patch.object(dc, "click_and_wait_three_signals", return_value={"ready": True, "attempts": 1, "ready_ms": 100.0, "focus_class": True, "draft_mounted": True, "active_focused": True}), \
+             mock.patch.object(dc, "read_draft_signals", side_effect=[
+                 {"exists": True, "focus_class": True, "draft_mounted": True, "active_focused": True, "draft_text": ""},
+                 {"exists": True, "focus_class": True, "draft_mounted": True, "active_focused": True, "draft_text": "第二条全新评论"},
+                 {"exists": True, "focus_class": True, "draft_mounted": True, "active_focused": True, "draft_text": "第二条全新评论"},
+             ]), \
+             mock.patch.object(dc.CommentNetworkCapture, "collect", _fake_collect_second), \
+             mock.patch.object(dc, "verify_comment_by_insert_ids", return_value={"attempted": True, "ok": True, "http_status": 200, "status_code": 0, "matched": True}), \
+             mock.patch.object(dc.time, "sleep", return_value=None), \
+             mock.patch.object(dc, "park_work_and_refocus_chat", return_value={"parked": True, "closed_extra_tabs": 0, "chat_refocused": True}):
+            res, code = dc.run_comment(
+                _make_args(target_opt=aweme_id, text_opt="第二条全新评论", author="示例账号", send=True, task_id="t_second_distinct"),
+                db_path=self.db_path,
+                send_env_file=self.env_file,
+            )
+
+        self.assertEqual(code, dc.EXIT_OK)
+        self.assertTrue(res["sent"])
+        self.assertFalse(res.get("skipped", False))
+        self.assertEqual(res["cid"], "7000000000000000961")
+        fake_cdp.dispatch_key.assert_called_once()
 
 
 if __name__ == "__main__":
