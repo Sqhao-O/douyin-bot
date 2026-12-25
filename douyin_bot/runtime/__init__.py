@@ -154,6 +154,7 @@ from .io_contract import (
     EXIT_UNKNOWN_AUDIT,
     UNTRUSTED_BOUNDARY_TAG,
     UNTRUSTED_UGC_KEYS,
+    UNTRUSTED_UGC_MAP_KEYS,
     TaskBudget,
     emit_heartbeat,
     human_pause,

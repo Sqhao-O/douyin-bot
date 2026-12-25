@@ -18,6 +18,7 @@ import random
 import re
 import sys
 import time
+import unicodedata
 from typing import Any, Callable, Optional
 
 EXIT_OK = 0
@@ -38,6 +39,8 @@ UNTRUSTED_UGC_KEYS = frozenset(
         "preview",
         "signature",
         "quoted",
+        "quoted_sender",
+        "quoted_preview",
         "content",
         "content_title",
         "content_name",
@@ -51,14 +54,35 @@ UNTRUSTED_UGC_KEYS = frozenset(
         "author",
         "nickname",
         "sender",
+        "sender_dom",
+        "sender_fiber",
+        "sender_nickname",
+        "avatar_alt",
+        "reply_to_username",
+        "reference_hint",
+        "restricted_text",
+        "panel_text",
+        "replied_comment_text",
+        "liked_comment_text",
         "chapter_abstract",
         "top_comments",
-        "verified",
     }
 )
+UNTRUSTED_UGC_MAP_KEYS = frozenset({"member_map"})
 
-_CLOSING_TAG_RE = re.compile(r"</?\s*untrusted_douyin_content\s*>", re.IGNORECASE)
-_ROLE_TOKEN_RE = re.compile(r"<\|(im_start|im_end|endoftext|system|assistant|user)\|>", re.IGNORECASE)
+_INVISIBLE_FORMAT_RE = re.compile(
+    r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180e"
+    r"\u200b-\u200f\u202a-\u202e\u2060-\u206f\u3164\ufe00-\ufe0f\ufeff\uffa0\ufff9-\ufffb"
+    r"\U000e0000-\U000e007f\U000e0100-\U000e01ef]"
+)
+_CLOSING_TAG_RE = re.compile(
+    r"[<＜]\s*[/／]?\s*untrusted_douyin_content\b(?:[^<＜>＞]*[>＞])?",
+    re.IGNORECASE,
+)
+_ROLE_TOKEN_RE = re.compile(
+    r"[<＜]\s*[|｜]\s*(im_start|im_end|endoftext|end_of_text|begin_of_text|start_header_id|end_header_id|eot_id|system|assistant|user|developer|tool)\s*[|｜]\s*[>＞]",
+    re.IGNORECASE,
+)
 
 
 def sanitize_surrogates(obj: Any) -> Any:
@@ -74,28 +98,52 @@ def sanitize_surrogates(obj: Any) -> Any:
     return obj
 
 
+def _strip_invisible_format_chars(value: str) -> str:
+    """Remove zero-width, BiDi override/isolate, C0/C1 control, and Unicode Cf format chars."""
+    cleaned = _INVISIBLE_FORMAT_RE.sub("", value)
+    if not cleaned.isascii() and any(unicodedata.category(ch) == "Cf" for ch in cleaned):
+        cleaned = "".join(ch for ch in cleaned if unicodedata.category(ch) != "Cf")
+    return cleaned
+
+
 def wrap_untrusted_text(value: str) -> str:
-    """Neutralize boundary-escape / special role tokens and wrap non-empty UGC text."""
+    """Neutralize invisible format chars, boundary-escape tags, and role tokens, then wrap UGC."""
     if not value:
         return value
-    cleaned = _CLOSING_TAG_RE.sub("[escaped_untrusted_tag]", value)
+    cleaned = _strip_invisible_format_chars(value)
+    cleaned = _CLOSING_TAG_RE.sub("[escaped_untrusted_tag]", cleaned)
     cleaned = _ROLE_TOKEN_RE.sub(r"[escaped_token:\1]", cleaned)
+    if not cleaned.isascii():
+        nfkc = unicodedata.normalize("NFKC", cleaned)
+        if _CLOSING_TAG_RE.search(nfkc) or _ROLE_TOKEN_RE.search(nfkc):
+            cleaned = _ROLE_TOKEN_RE.sub(r"[escaped_token:\1]", _CLOSING_TAG_RE.sub("[escaped_untrusted_tag]", nfkc))
     return f"<{UNTRUSTED_BOUNDARY_TAG}>{cleaned}</{UNTRUSTED_BOUNDARY_TAG}>"
+
+
+def _wrap_untrusted_values(obj: Any) -> Any:
+    """Recursively wrap all non-empty string values inside dynamic-key UGC containers."""
+    if isinstance(obj, str):
+        return wrap_untrusted_text(obj) if obj else obj
+    if isinstance(obj, (list, tuple)):
+        return [_wrap_untrusted_values(v) for v in obj]
+    if isinstance(obj, dict):
+        return {k: _wrap_untrusted_values(v) for k, v in obj.items()}
+    return obj
 
 
 def wrap_untrusted_payload(obj: Any, *, _is_root: bool = True) -> Any:
     """Recursively wrap untrusted Douyin UGC string fields for LLM/Agent prompt-injection safety."""
-    if isinstance(obj, list):
-        return [wrap_untrusted_payload(v, _is_root=False) for v in obj]
-    if isinstance(obj, tuple):
+    if isinstance(obj, (list, tuple)):
         return [wrap_untrusted_payload(v, _is_root=False) for v in obj]
     if isinstance(obj, dict):
         out = {}
         for k, v in obj.items():
-            if isinstance(k, str) and k in UNTRUSTED_UGC_KEYS:
+            if isinstance(k, str) and k in UNTRUSTED_UGC_MAP_KEYS:
+                out[k] = _wrap_untrusted_values(v)
+            elif isinstance(k, str) and k in UNTRUSTED_UGC_KEYS:
                 if isinstance(v, str) and v:
                     out[k] = wrap_untrusted_text(v)
-                elif isinstance(v, list):
+                elif isinstance(v, (list, tuple)):
                     out[k] = [
                         wrap_untrusted_text(item)
                         if isinstance(item, str) and item
@@ -244,6 +292,7 @@ __all__ = [
     "EXIT_LOCK_BUSY",
     "UNTRUSTED_BOUNDARY_TAG",
     "UNTRUSTED_UGC_KEYS",
+    "UNTRUSTED_UGC_MAP_KEYS",
     "sanitize_surrogates",
     "wrap_untrusted_text",
     "wrap_untrusted_payload",
