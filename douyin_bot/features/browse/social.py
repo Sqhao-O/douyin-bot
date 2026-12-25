@@ -813,7 +813,7 @@ def run_engage(
                     type=getattr(args, "type", "auto"),
                     send=want_send,
                     dry_run=not want_send,
-                    dedupe=getattr(args, "dedupe", "any"),
+                    dedupe=getattr(args, "dedupe", "same-text"),
                     author=getattr(args, "author", cdpmod.get_default_self_author(eff_env)),
                     audit_retry=bool(getattr(args, "audit_retry", False)),
                     max_attempts=int(getattr(args, "max_attempts", 2)),
@@ -985,8 +985,8 @@ def register_browse_subparsers(subparsers: Any) -> None:
     p_eng.add_argument("--comment", default="", help="发表评论文本")
     p_eng.add_argument("--task-id", default="", help="幂等账本 task_id（--send 必填）")
     p_eng.add_argument("--type", choices=["auto", "note", "video", "article"], default="auto")
-    p_eng.add_argument("--dedupe", choices=["any", "same-text", "off"], default="any")
-    p_eng.add_argument("--author", default=cdpmod.get_default_self_author(), help="查重匹配的己方昵称子串（默认读取 DOUYIN_SELF_NICKNAME）")
+    p_eng.add_argument("--dedupe", choices=["any", "same-text", "off"], default="same-text", help="评论区查重策略：same-text=仅同文跳过（默认）；any=作者已有任意评论即跳过；off=关闭评论区查重")
+    p_eng.add_argument("--author", default=cdpmod.get_default_self_author(), help="查重匹配的己方昵称（默认读取 DOUYIN_BOT_SELF_NICKNAME 或 send.env）")
     p_eng.add_argument("--audit-retry", action="store_true", default=False)
     p_eng.add_argument("--max-attempts", type=int, default=2)
     p_eng.add_argument("--screenshot", default="none")

@@ -331,6 +331,12 @@ def run_comment(
     reply_to = (getattr(args, "reply_to", None) or "").strip()
     is_reply = bool(reply_to)
     reply_to_is_cid = bool(is_reply and re.fullmatch(r"\d{15,22}", reply_to))
+    author_substr = str(getattr(args, "author", "") or "")
+    author_uid = str(getattr(args, "author_uid", "") or "").strip()
+    if author_uid == "0":
+        author_uid = ""
+    author_sec_uid = str(getattr(args, "author_sec_uid", "") or "").strip()
+    has_author_identity = bool(normalize_comment_text(author_substr) or author_uid or author_sec_uid)
 
     if want_send and not task_id:
         return {"ok": False, "error": "missing_--task-id_required_for_--send", "sent": False}, EXIT_INVALID_ARG
@@ -509,6 +515,8 @@ def run_comment(
         st["snap_before"] = snap_before
         comments_before_summary: Dict[str, Any] = {
             "xhr_total": snap_before["xhr_total"],
+            "has_more": bool(snap_before.get("has_more", False)),
+            "exhaustive": bool(snap_before.get("exhaustive", False)),
             "dom_item_count": snap_before["dom_item_count"],
             "header_count": snap_before["header_count"],
             "audit_reliable": snap_before["audit_reliable"],
@@ -553,12 +561,35 @@ def run_comment(
 
             thread_snap = read_thread_replies_for_item(c, net, st["item_nonce"] or "", resolved_target_cid)
             st["thread_replies_before"] = list(thread_snap.get("replies") or [])
-            dedupe = check_duplicate_comments(thread_snap["replies"], author_substr=args.author, target_text=text, mode=args.dedupe)
+            dedupe = check_duplicate_comments(
+                thread_snap["replies"],
+                author_substr=author_substr,
+                target_text=text,
+                mode=args.dedupe,
+                author_uid=author_uid,
+                author_sec_uid=author_sec_uid,
+            )
             dedupe["scope"] = "reply_thread"
             dedupe["thread_replies_checked"] = len(thread_snap["replies"])
             comments_before_summary["thread_audit_reliable"] = thread_snap["audit_reliable"]
         else:
-            dedupe = check_duplicate_comments(snap_before["comments"], author_substr=args.author, target_text=text, mode=args.dedupe)
+            dedupe = check_duplicate_comments(
+                snap_before["comments"],
+                author_substr=author_substr,
+                target_text=text,
+                mode=args.dedupe,
+                author_uid=author_uid,
+                author_sec_uid=author_sec_uid,
+            )
+
+        if dedupe.get("warning"):
+            try:
+                print(
+                    f"[douyin-bot] WARNING: {dedupe['warning']} (--author / DOUYIN_BOT_SELF_NICKNAME is empty; comment dedupe skipped).",
+                    file=sys.stderr,
+                )
+            except Exception:
+                pass
 
         st["comments_before_summary"] = comments_before_summary
         st["dedupe"] = dedupe
@@ -587,29 +618,114 @@ def run_comment(
         err = _probe_panel_and_dedupe(ctx)
         if err is not None:
             return {"error": err["error"], "exit_code": err["exit_code"], "payload": err["payload"]}
-        dedupe = st["dedupe"]
-        if dedupe.get("duplicate"):
-            matched_cid = (dedupe.get("matched_comment") or {}).get("cid") or None
+
+        existing_row = ctx.existing_ledger_row or {}
+        existing_cid = str(existing_row.get("cid") or "").strip()
+
+        # O(1) authoritative check via insert_ids when ledger row already carries a top-level cid
+        insert_ids_audit: Optional[Dict[str, Any]] = None
+        if not is_reply and existing_cid.isdigit():
+            insert_ids_audit = verify_comment_by_insert_ids(
+                ctx.cdp,
+                aweme_id=st["aweme_id"],
+                cid=existing_cid,
+                template_query=net.get_latest_comment_list_query(),
+            )
+            if insert_ids_audit.get("attempted") and insert_ids_audit.get("ok") and insert_ids_audit.get("matched"):
+                return {
+                    "confirmed": True,
+                    "cid": existing_cid,
+                    "detail": "audit_confirmed_by_insert_ids",
+                    "insert_ids_check": insert_ids_audit,
+                    "payload": {
+                        "skipped": True,
+                        "reason": "audit_confirmed_by_insert_ids",
+                        "reply_to": None,
+                        "reply_target": None,
+                        "ledger_target": st["ledger_target"],
+                        "ledger_action_type": st["ledger_action_type"],
+                        "page_type": st["page_type"],
+                        "url": st["cur_url"],
+                        "cid": existing_cid,
+                        "drifted": False,
+                        "insert_ids_verified": True,
+                        "insert_ids_check": insert_ids_audit,
+                        "playback": st["playback"],
+                        "comment_panel": st["panel_info"],
+                        "dedupe": st["dedupe"],
+                        "ledger_precheck": ctx.extra.get("ledger_precheck"),
+                        "comments_before": st["comments_before_summary"],
+                    },
+                }
+
+        checked_items = st["thread_replies_before"] if is_reply else (st["snap_before"].get("comments") or [])
+        if existing_cid and any(str(c.get("cid") or "").strip() == existing_cid for c in checked_items):
+            return {
+                "confirmed": True,
+                "cid": existing_cid,
+                "detail": "audit_existing_cid_in_snapshot",
+                "payload": _duplicate_payload(ctx.extra.get("ledger_precheck"), existing_cid),
+            }
+
+        audit_dedupe = st["dedupe"]
+        if args.dedupe == "off" and has_author_identity:
+            audit_dedupe = check_duplicate_comments(
+                checked_items,
+                author_substr=author_substr,
+                target_text=text,
+                mode="same-text",
+                author_uid=author_uid,
+                author_sec_uid=author_sec_uid,
+            )
+        if audit_dedupe.get("duplicate"):
+            matched_cid = (audit_dedupe.get("matched_comment") or {}).get("cid") or None
             return {
                 "confirmed": True,
                 "cid": matched_cid,
-                "detail": f"audit_existing_{args.dedupe}",
+                "detail": f"audit_existing_{audit_dedupe.get('mode') or args.dedupe}",
                 "payload": _duplicate_payload(ctx.extra.get("ledger_precheck"), matched_cid),
             }
-        audit_ok = bool(
-            st["comments_before_summary"].get("thread_audit_reliable")
-            if is_reply else st["snap_before"].get("audit_reliable")
-        )
-        if not audit_ok:
+
+        if (
+            insert_ids_audit is not None
+            and insert_ids_audit.get("attempted")
+            and insert_ids_audit.get("ok")
+            and not insert_ids_audit.get("matched")
+        ):
             return {
+                "absent": True,
+                "detail": "audit_absent_by_insert_ids",
+                "insert_ids_check": insert_ids_audit,
+            }
+
+        refusal_reasons: List[str] = []
+        if not has_author_identity:
+            refusal_reasons.append("empty_author")
+        if is_reply:
+            if not st["comments_before_summary"].get("thread_audit_reliable"):
+                refusal_reasons.append("thread_audit_not_reliable")
+        else:
+            if not st["snap_before"].get("audit_reliable"):
+                refusal_reasons.append("audit_not_reliable")
+            if not st["snap_before"].get("exhaustive"):
+                refusal_reasons.append("snapshot_not_exhaustive")
+
+        if refusal_reasons:
+            return {
+                "confirmed": False,
+                "absent": False,
                 "error": "audit_not_reliable_refuse_retry",
-                "exit_code": EXIT_BLOCKED_GATE,
+                "detail": "audit_not_reliable_refuse_retry",
+                "exit_code": EXIT_UNKNOWN_AUDIT,
+                "refusal_reasons": refusal_reasons,
                 "payload": {
                     "reply_to": reply_to or None,
                     "ledger_target": st["ledger_target"],
                     "ledger_action_type": st["ledger_action_type"],
                     "ledger_precheck": ctx.extra.get("ledger_precheck"),
                     "comments_before": st["comments_before_summary"],
+                    "dedupe": st["dedupe"],
+                    "audit_refusal_reasons": refusal_reasons,
                 },
             }
         return {"absent": True, "detail": f"audit_absent_before_retry:{args.dedupe}"}
@@ -631,7 +747,7 @@ def run_comment(
             if pre_dyn["action"] in ("skip_confirmed", "block"):
                 return {"ok": True, "target_key": lkey, "action_type": lact, "payload": {"reply_target": st["reply_target_info"]}}
             if pre_dyn["action"] == "audit_then_release":
-                audit_ok = bool(st["comments_before_summary"].get("thread_audit_reliable"))
+                audit_ok = bool(has_author_identity and st["comments_before_summary"].get("thread_audit_reliable"))
                 if st["dedupe"].get("duplicate") or not audit_ok:
                     return {"ok": True, "target_key": lkey, "action_type": lact, "payload": {"reply_target": st["reply_target_info"]}}
 
@@ -1168,6 +1284,7 @@ def run_comment(
                 "input_locate": st["loc"],
                 "signals": st["signals"],
                 "draft_verify": st["draft_check"],
+                "dedupe": st["dedupe"],
                 "comments_before": st["comments_before_summary"],
                 "comments_after": {
                     "xhr_total": snap_post["xhr_total"],
@@ -1222,6 +1339,11 @@ def run_comment(
             payload["hint"] = "UNKNOWN_NEED_AUDIT/SENDING never auto-retries; pass --audit-retry only to perform read-only audit first."
         elif code == EXIT_OK and payload.get("skipped") and payload.get("ledger_status") == ledger.STATUS_CONFIRMED and "dedupe" not in payload:
             payload["already_confirmed"] = True
+
+        if st["dedupe"]:
+            payload.setdefault("dedupe", st["dedupe"])
+            if st["dedupe"].get("warning"):
+                payload.setdefault("warning", st["dedupe"]["warning"])
 
         outcome = (ctx.verify_result or {}).get("outcome")
         if isinstance(outcome, dict) and ctx.dispatched:
@@ -1289,8 +1411,8 @@ def add_comment_arguments(parser: argparse.ArgumentParser) -> None:
     mode_group.add_argument("--send", action="store_true", default=False, help="显式真发（须同时满足 send.env 总闸放行）")
     mode_group.add_argument("--dry-run", action="store_true", default=False, help="仅演练到填字验真不按 Enter（默认行为）")
 
-    parser.add_argument("--dedupe", choices=["any", "same-text", "off"], default="any", help="评论区查重策略：any=作者已有任意评论即跳过（默认）；same-text=仅同文跳过；off=关闭评论区查重")
-    parser.add_argument("--author", default=config.get_default_self_author(), help="查重匹配的己方昵称子串（默认读取 DOUYIN_BOT_SELF_NICKNAME 或 send.env）")
+    parser.add_argument("--dedupe", choices=["any", "same-text", "off"], default="same-text", help="评论区查重策略：same-text=仅同文跳过（默认）；any=作者已有任意评论即跳过；off=关闭评论区查重")
+    parser.add_argument("--author", default=config.get_default_self_author(), help="查重匹配的己方昵称（默认读取 DOUYIN_BOT_SELF_NICKNAME 或 send.env）")
     parser.add_argument("--audit-retry", action="store_true", default=False, help="仅当只读审计确认远端不存在时，才将 SENDING/UNKNOWN_NEED_AUDIT 释放为 FAILED_DEFINITE 并尝试补发")
     parser.add_argument("--max-attempts", type=int, default=2, help="账本最大尝试次数（默认 2，上限 5）")
     parser.add_argument("--screenshot", default=DEFAULT_DRYRUN_SHOT, help=f"截图路径（dry-run 默认 {DEFAULT_DRYRUN_SHOT}，传 none 禁用）")

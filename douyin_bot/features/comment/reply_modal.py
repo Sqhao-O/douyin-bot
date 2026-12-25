@@ -200,6 +200,7 @@ def read_comments_snapshot(
     xhr_comments: List[Dict[str, Any]] = []
     seen_cids = set()
     xhr_total: Optional[int] = None
+    has_more_seen: Optional[bool] = None
     matched_xhr = False
     for pl in reversed(net.comment_lists):
         if pl.get("status_code") != 0:
@@ -210,13 +211,20 @@ def read_comments_snapshot(
                 matched_xhr = True
                 if xhr_total is None:
                     xhr_total = 0
+                if has_more_seen is None and pl.get("has_more") is not None:
+                    has_more_seen = bool(pl.get("has_more"))
             continue
         if aweme_id and not any(str(c.get("aweme_id", "")) == str(aweme_id) for c in cs):
             continue
         matched_xhr = True
-        if xhr_total is None and isinstance(pl.get("total"), int):
-            xhr_total = pl["total"]
+        raw_total = pl.get("total")
+        if xhr_total is None and isinstance(raw_total, int) and not isinstance(raw_total, bool):
+            xhr_total = raw_total
+        if has_more_seen is None and pl.get("has_more") is not None:
+            has_more_seen = bool(pl.get("has_more"))
         for c in cs:
+            if len(xhr_comments) >= limit:
+                break
             if aweme_id and str(c.get("aweme_id", "")) not in ("", str(aweme_id)):
                 continue
             cid = str(c.get("cid") or "")
@@ -225,28 +233,51 @@ def read_comments_snapshot(
             if cid:
                 seen_cids.add(cid)
             user = c.get("user") or {}
+            raw_uid = str(user.get("uid") or "").strip()
+            sec_uid = str(user.get("sec_uid") or user.get("secUid") or "").strip()
             xhr_comments.append({
                 "cid": cid,
                 "author": (user.get("nickname") or "").strip(),
+                "author_uid": "" if raw_uid == "0" else raw_uid,
+                "author_sec_uid": sec_uid,
                 "text": (c.get("text") or "").strip()[:300],
                 "source": "xhr",
             })
-            if len(xhr_comments) >= limit:
-                break
 
     dom_items = dom_res.get("items") or []
     merged = _merge_xhr_and_dom_comments(xhr_comments, dom_items)
 
+    has_more = bool(has_more_seen)
+    empty_hint = bool(dom_res.get("empty_hint"))
+    header_count = dom_res.get("header_count")
+    conflicting_header = (
+        isinstance(header_count, int)
+        and not isinstance(header_count, bool)
+        and header_count > len(merged)
+    )
+    if has_more:
+        exhaustive = False
+    elif matched_xhr and xhr_total == 0:
+        exhaustive = True
+    elif empty_hint and (xhr_total is None or xhr_total == 0) and not conflicting_header:
+        exhaustive = True
+    elif matched_xhr and xhr_total is not None and len(merged) >= xhr_total:
+        exhaustive = True
+    else:
+        exhaustive = False
+
     audit_reliable = bool(
         matched_xhr
-        or (dom_res.get("found_visible_list") and (dom_res.get("total_dom_items", 0) > 0 or dom_res.get("empty_hint")))
+        or (dom_res.get("found_visible_list") and (dom_res.get("total_dom_items", 0) > 0 or empty_hint))
     )
     return {
         "xhr_total": xhr_total,
+        "has_more": has_more,
+        "exhaustive": exhaustive,
         "dom_item_count": int(dom_res.get("total_dom_items") or 0),
         "dom_visible_list": bool(dom_res.get("found_visible_list")),
-        "header_count": dom_res.get("header_count"),
-        "empty_hint": bool(dom_res.get("empty_hint")),
+        "header_count": header_count,
+        "empty_hint": empty_hint,
         "audit_reliable": audit_reliable,
         "xhr_count": len(xhr_comments),
         "comments": merged,
@@ -492,9 +523,13 @@ def _collect_xhr_comments_from_net(net: Any, aweme_id: str) -> List[Dict[str, An
             if cid:
                 seen.add(cid)
             user = c.get("user") or {}
+            raw_uid = str(user.get("uid") or "").strip()
+            sec_uid = str(user.get("sec_uid") or user.get("secUid") or "").strip()
             out.append({
                 "cid": cid,
                 "author": (user.get("nickname") or "").strip(),
+                "author_uid": "" if raw_uid == "0" else raw_uid,
+                "author_sec_uid": sec_uid,
                 "text": (c.get("text") or "").strip()[:300],
                 "user_digged": c.get("user_digged"),
                 "digg_count": c.get("digg_count"),
