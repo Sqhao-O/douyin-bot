@@ -446,6 +446,7 @@ def send_chat_message(
                 modality, text_baseline, after_snap,
                 composer_cleared=composer_cleared, send_xhrs=arb_xhrs,
                 toast_text=toast_text, image_phase_confirmed=state["image_phase_confirmed"],
+                expected_text=clean_text,
             )
             if arb.get("ledger_status") in (ledger.STATUS_CONFIRMED, ledger.STATUS_FAILED_DEFINITE) or arb.get("exit_code") == EXIT_CAPTCHA_OR_AUTH or time.time() >= dl:
                 break

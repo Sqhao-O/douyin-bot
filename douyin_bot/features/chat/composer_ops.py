@@ -602,39 +602,103 @@ def _snapshot_chat_baseline(cdp: Any) -> Dict[str, Any]:
 
 
 def _extract_im_xhrs_from_tap(tap: CDPNetworkTap) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
-    """Return (summary_list, arbiter_xhrs) from CDPNetworkTap records + pending responses."""
+    """Return (summary_list, arbiter_xhrs) from completed, non-failed CDPNetworkTap responses."""
     summary: List[Dict[str, Any]] = []
     arb_xhrs: List[Dict[str, Any]] = []
     seen_rids = set()
+    finished_rids = getattr(tap, "finished", None) or set()
+    failed_rids = getattr(tap, "failed_rids", None) or set()
 
     for route in ("im_send", "im_upload"):
         for rec in tap.records.get(route, ()):
             rid = rec.get("request_id")
             if rid:
                 seen_rids.add(rid)
-            u = str(rec.get("url") or "")
-            parsed = endpoints.parse_im_send_response(
-                int(rec.get("http_status") or 0),
-                rec.get("payload") if isinstance(rec.get("payload"), dict) else None,
-                is_binary=bool(rec.get("is_binary")),
+            is_failed = bool(rid and rid in failed_rids)
+            is_completed = (not is_failed) and (
+                bool(rec.get("finished")) or (bool(rid) and rid in finished_rids)
             )
+            u = str(rec.get("url") or "")
+            short_url = u.split("?")[0][-80:]
+            http_status = int(rec.get("http_status") or 0)
+            payload = rec.get("payload") if isinstance(rec.get("payload"), dict) else None
+            is_binary = bool(rec.get("is_binary"))
+
+            if is_failed:
+                parsed: Dict[str, Any] = {
+                    "http_status": http_status,
+                    "is_binary": is_binary,
+                    "http_ok": False,
+                    "status_code": None,
+                    "status_msg": "",
+                    "rejected": False,
+                    "completed": False,
+                    "failed": True,
+                    "in_flight": False,
+                    "parse_ok": False,
+                    "route": route,
+                    "url": short_url,
+                }
+                arb_xhrs.append(parsed)
+                summary.append({"status": http_status, "url": short_url, "is_binary": is_binary, "failed": True})
+                continue
+
+            if not is_completed:
+                parsed = endpoints.parse_im_send_response(
+                    http_status,
+                    payload,
+                    is_binary=is_binary,
+                )
+                # Never fabricate http_ok=True for an unfinished (in-flight) request.
+                parsed["http_ok"] = False
+                parsed["completed"] = False
+                parsed["failed"] = False
+                parsed["in_flight"] = True
+                parsed["parse_ok"] = bool(rec.get("parse_ok"))
+                parsed["route"] = route
+                parsed["url"] = short_url
+                arb_xhrs.append(parsed)
+                summary.append({"status": http_status, "url": short_url, "is_binary": is_binary, "in_flight": True})
+                continue
+
+            parsed = endpoints.parse_im_send_response(
+                http_status,
+                payload,
+                is_binary=is_binary,
+            )
+            parsed["completed"] = True
+            parsed["failed"] = False
+            parsed["in_flight"] = False
+            parsed["parse_ok"] = bool(rec.get("parse_ok"))
             parsed["route"] = route
-            parsed["url"] = u.split("?")[0][-80:]
+            parsed["url"] = short_url
             arb_xhrs.append(parsed)
-            summary.append({"status": parsed["http_status"], "url": parsed["url"], "is_binary": parsed["is_binary"]})
+            summary.append({"status": parsed["http_status"], "url": short_url, "is_binary": parsed["is_binary"]})
 
     for rid, meta in tap.pending.items():
-        if rid in seen_rids:
+        if rid in seen_rids or rid in failed_rids:
+            continue
+        route = str(meta.get("route") or "")
+        if route not in ("im_send", "im_upload"):
+            continue
+        if rid not in finished_rids:
+            # In-flight request (responseReceived without loadingFinished):
+            # never fabricate binary HTTP 200 success before completion.
             continue
         status = int(meta.get("status") or 0)
         if status <= 0:
             continue
         u = str(meta.get("url") or "")
+        short_url = u.split("?")[0][-80:]
         parsed = endpoints.parse_im_send_response(status, None, is_binary=True)
-        parsed["route"] = str(meta.get("route") or "im_send")
-        parsed["url"] = u.split("?")[0][-80:]
+        parsed["completed"] = True
+        parsed["failed"] = False
+        parsed["in_flight"] = False
+        parsed["parse_ok"] = False
+        parsed["route"] = route
+        parsed["url"] = short_url
         arb_xhrs.append(parsed)
-        summary.append({"status": status, "url": parsed["url"], "is_binary": True})
+        summary.append({"status": status, "url": short_url, "is_binary": True})
 
     return summary, arb_xhrs
 

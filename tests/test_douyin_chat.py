@@ -1938,6 +1938,10 @@ class TestChatLedgerAndThreeModalityVerification(unittest.TestCase):
         orig_call = cdp.call
 
         def _call(method, params=None, **kwargs):
+            if method == "Input.insertText" and after_tail is None:
+                inserted = str((params or {}).get("text") or "")
+                if inserted:
+                    post_tail["text"] = inserted
             if method == "Input.dispatchKeyEvent" and (params or {}).get("key") == "Enter" and (params or {}).get("type") == "keyUp":
                 sent_enter[0] = True
                 if emit_im_200:
@@ -2211,6 +2215,303 @@ class TestChatLedgerAndThreeModalityVerification(unittest.TestCase):
             row = runtime_ledger.get_action("t_img_txt_partial", "示例好友", "chat_send", db_path=db_path)
             self.assertEqual(row["status"], "UNKNOWN_NEED_AUDIT")
             self.assertIn("image_confirmed_text_unverified", row["detail"])
+
+
+class TestIssue15ImSendXhrArbiterRegression(unittest.TestCase):
+    """End-to-end offline regressions linking CDPNetworkTap -> _extract_im_xhrs_from_tap -> arbitrate_chat_send."""
+
+    @staticmethod
+    def _make_tap_cdp(bodies=None):
+        import collections
+
+        class _TapCDP:
+            def __init__(self):
+                self.events = collections.deque(maxlen=2000)
+                self.bodies = dict(bodies or {})
+                self.body_calls = []
+
+            def drain_events(self):
+                batch = list(self.events)
+                self.events.clear()
+                return batch
+
+            def call(self, method, params=None, timeout=15.0):
+                if method == "Network.getResponseBody":
+                    rid = (params or {}).get("requestId")
+                    self.body_calls.append(rid)
+                    if rid not in self.bodies:
+                        raise RuntimeError("No resource with given identifier found")
+                    return self.bodies[rid]
+                return {}
+
+        return _TapCDP()
+
+    def test_e2e_response_200_then_loading_failed_never_confirms_exit_6(self):
+        from douyin_bot.adapters.douyin import endpoints, evidence
+        from douyin_bot.features.chat.composer_ops import _extract_im_xhrs_from_tap
+        from douyin_bot.runtime.network import CDPNetworkTap
+
+        cdp = self._make_tap_cdp()
+        tap = CDPNetworkTap(routes={"im_send": endpoints.IM_SEND_RE}, submit_routes=("im_send",), immediate_fetch=True)
+        cdp.events.extend([
+            {"method": "Network.requestWillBeSent", "params": {"requestId": "im_fail_1", "type": "Fetch", "request": {"method": "POST", "url": "https://imapi.douyin.com/v1/message/send"}}},
+            {"method": "Network.responseReceived", "params": {"requestId": "im_fail_1", "type": "Fetch", "response": {"status": 200, "url": "https://imapi.douyin.com/v1/message/send", "headers": {"content-type": "application/x-protobuf"}}}},
+            {"method": "Network.loadingFailed", "params": {"requestId": "im_fail_1", "errorText": "net::ERR_CONNECTION_RESET", "canceled": False}},
+        ])
+        tap.drain(cdp)
+
+        self.assertNotIn("im_fail_1", tap.pending)
+        self.assertIn("im_fail_1", tap.failed_rids)
+        summary, arb_xhrs = _extract_im_xhrs_from_tap(tap)
+        self.assertEqual(summary, [])
+        self.assertFalse(any(x.get("http_ok") for x in arb_xhrs))
+
+        baseline = {"baseline_tail_msg_key": "7000000000000000501", "baseline_self_count": 1, "baseline_error_icon_count": 0}
+        optimistic_after = {
+            "baseline_tail_msg_key": "cid_local_drop",
+            "baseline_self_count": 2,
+            "baseline_error_icon_count": 0,
+            "tail_msg": {"client_id": "cid_local_drop", "is_from_me": True, "is_sending": False, "is_delivered": False, "kind": "text", "text": "网络断开测试"},
+        }
+        verdict = evidence.arbitrate_chat_send(
+            "text",
+            baseline,
+            optimistic_after,
+            composer_cleared=True,
+            send_xhrs=arb_xhrs,
+            expected_text="网络断开测试",
+        )
+        self.assertFalse(verdict["verified"])
+        self.assertEqual(verdict["ledger_status"], "UNKNOWN_NEED_AUDIT")
+        self.assertEqual(verdict["exit_code"], EXIT_UNKNOWN_AUDIT)
+
+    def test_e2e_inflight_200_waits_then_json_reject_yields_failed_definite_exit_4(self):
+        from douyin_bot.adapters.douyin import endpoints, evidence
+        from douyin_bot.features.chat.composer_ops import _extract_im_xhrs_from_tap
+        from douyin_bot.runtime.network import CDPNetworkTap
+
+        reject_body = json.dumps({"status_code": 3002001, "status_msg": "对方未关注你"})
+        cdp = self._make_tap_cdp(bodies={"im_slow_1": {"body": reject_body, "base64Encoded": False}})
+        tap = CDPNetworkTap(routes={"im_send": endpoints.IM_SEND_RE}, submit_routes=("im_send",), immediate_fetch=True)
+
+        # Poll 1: responseReceived(200) arrived, loadingFinished has NOT arrived yet!
+        cdp.events.extend([
+            {"method": "Network.requestWillBeSent", "params": {"requestId": "im_slow_1", "type": "Fetch", "request": {"method": "POST", "url": "https://imapi.douyin.com/v1/message/send"}}},
+            {"method": "Network.responseReceived", "params": {"requestId": "im_slow_1", "type": "Fetch", "response": {"status": 200, "url": "https://imapi.douyin.com/v1/message/send", "headers": {"content-type": "application/json"}}}},
+        ])
+        tap.drain(cdp)
+        summary1, arb_xhrs1 = _extract_im_xhrs_from_tap(tap)
+        self.assertEqual(summary1, [])
+        self.assertFalse(any(x.get("http_ok") for x in arb_xhrs1))
+
+        baseline = {"baseline_tail_msg_key": "7000000000000000501", "baseline_self_count": 1, "baseline_error_icon_count": 0}
+        optimistic_after = {
+            "baseline_tail_msg_key": "cid_local_2",
+            "baseline_self_count": 2,
+            "baseline_error_icon_count": 0,
+            "tail_msg": {"client_id": "cid_local_2", "is_from_me": True, "is_sending": False, "is_delivered": False, "kind": "text", "text": "受限测试"},
+        }
+        v1 = evidence.arbitrate_chat_send(
+            "text",
+            baseline,
+            optimistic_after,
+            composer_cleared=True,
+            send_xhrs=arb_xhrs1,
+            expected_text="受限测试",
+        )
+        self.assertEqual(v1["ledger_status"], "UNKNOWN_NEED_AUDIT")
+        self.assertEqual(v1["exit_code"], EXIT_UNKNOWN_AUDIT)
+
+        # Poll 2: loadingFinished arrives with JSON status_code != 0 -> FAILED_DEFINITE (exit 4)!
+        cdp.events.append({"method": "Network.loadingFinished", "params": {"requestId": "im_slow_1", "encodedDataLength": len(reject_body)}})
+        tap.drain(cdp)
+        _, arb_xhrs2 = _extract_im_xhrs_from_tap(tap)
+        self.assertTrue(any(x.get("rejected") for x in arb_xhrs2))
+        self.assertFalse(any(x.get("http_ok") for x in arb_xhrs2))
+        v2 = evidence.arbitrate_chat_send(
+            "text",
+            baseline,
+            optimistic_after,
+            composer_cleared=True,
+            send_xhrs=arb_xhrs2,
+            expected_text="受限测试",
+        )
+        self.assertFalse(v2["verified"])
+        self.assertEqual(v2["ledger_status"], "FAILED_DEFINITE")
+        self.assertEqual(v2["exit_code"], EXIT_FAILED_DEFINITE)
+
+    def test_e2e_finished_binary_protobuf_200_with_sending_and_text_checks(self):
+        import base64
+        from douyin_bot.adapters.douyin import endpoints, evidence
+        from douyin_bot.features.chat.composer_ops import _extract_im_xhrs_from_tap
+        from douyin_bot.runtime.network import CDPNetworkTap
+
+        proto_bytes = b"\x08\x01\x12\x04\xff\xfe\x00\x80"
+        cdp = self._make_tap_cdp(bodies={
+            "im_pb_1": {"body": base64.b64encode(proto_bytes).decode("ascii"), "base64Encoded": True},
+        })
+        tap = CDPNetworkTap(routes={"im_send": endpoints.IM_SEND_RE}, submit_routes=("im_send",), immediate_fetch=True)
+        cdp.events.extend([
+            {"method": "Network.requestWillBeSent", "params": {"requestId": "im_pb_1", "type": "Fetch", "request": {"method": "POST", "url": "https://imapi.douyin.com/v1/message/send"}}},
+            {"method": "Network.responseReceived", "params": {"requestId": "im_pb_1", "type": "Fetch", "response": {"status": 200, "url": "https://imapi.douyin.com/v1/message/send", "headers": {"Content-Type": "application/x-protobuf"}}}},
+            {"method": "Network.loadingFinished", "params": {"requestId": "im_pb_1", "encodedDataLength": len(proto_bytes)}},
+        ])
+        tap.drain(cdp)
+        summary, arb_xhrs = _extract_im_xhrs_from_tap(tap)
+        self.assertEqual(len(summary), 1)
+        self.assertTrue(arb_xhrs[0]["http_ok"])
+        self.assertTrue(arb_xhrs[0]["is_binary"])
+        self.assertTrue(arb_xhrs[0]["completed"])
+
+        baseline = {"baseline_tail_msg_key": "7000000000000000501", "baseline_self_count": 1, "baseline_error_icon_count": 0}
+        # Still is_sending=True -> MUST NOT prematurely confirm
+        sending_after = {
+            "baseline_tail_msg_key": "cid_pb_1",
+            "baseline_self_count": 2,
+            "baseline_error_icon_count": 0,
+            "tail_msg": {"client_id": "cid_pb_1", "is_from_me": True, "is_sending": True, "is_delivered": False, "kind": "text", "text": "二进制成功测试"},
+        }
+        v_sending = evidence.arbitrate_chat_send(
+            "text", baseline, sending_after,
+            composer_cleared=True, send_xhrs=arb_xhrs, expected_text="二进制成功测试",
+        )
+        self.assertEqual(v_sending["ledger_status"], "UNKNOWN_NEED_AUDIT")
+        self.assertEqual(v_sending["exit_code"], EXIT_UNKNOWN_AUDIT)
+
+        # Text mismatch -> MUST NOT confirm
+        wrong_text_after = {
+            "baseline_tail_msg_key": "cid_pb_1",
+            "baseline_self_count": 2,
+            "baseline_error_icon_count": 0,
+            "tail_msg": {"client_id": "cid_pb_1", "is_from_me": True, "is_sending": False, "is_delivered": False, "kind": "text", "text": "另一条不相关文本"},
+        }
+        v_mismatch = evidence.arbitrate_chat_send(
+            "text", baseline, wrong_text_after,
+            composer_cleared=True, send_xhrs=arb_xhrs, expected_text="二进制成功测试",
+        )
+        self.assertEqual(v_mismatch["ledger_status"], "UNKNOWN_NEED_AUDIT")
+        self.assertEqual(v_mismatch["exit_code"], EXIT_UNKNOWN_AUDIT)
+
+        # Non-sending own bubble with matching text + finished binary 200 -> CONFIRMED (exit 0)
+        ok_after = {
+            "baseline_tail_msg_key": "cid_pb_1",
+            "baseline_self_count": 2,
+            "baseline_error_icon_count": 0,
+            "tail_msg": {"client_id": "cid_pb_1", "is_from_me": True, "is_sending": False, "is_delivered": False, "kind": "text", "text": "二进制成功测试"},
+        }
+        v_ok = evidence.arbitrate_chat_send(
+            "text", baseline, ok_after,
+            composer_cleared=True, send_xhrs=arb_xhrs, expected_text="二进制成功测试",
+        )
+        self.assertTrue(v_ok["verified"])
+        self.assertEqual(v_ok["ledger_status"], "CONFIRMED")
+        self.assertEqual(v_ok["exit_code"], EXIT_OK)
+
+    def test_e2e_image_mode_upload_200_alone_never_confirms_until_im_send_finishes(self):
+        from douyin_bot.adapters.douyin import endpoints, evidence
+        from douyin_bot.features.chat.composer_ops import _extract_im_xhrs_from_tap
+        from douyin_bot.runtime.network import CDPNetworkTap
+
+        cdp = self._make_tap_cdp(bodies={
+            "up_1": {"body": json.dumps({"status_code": 0}), "base64Encoded": False},
+            "send_1": {"body": "", "base64Encoded": False},
+        })
+        tap = CDPNetworkTap(
+            routes={"im_send": endpoints.IM_SEND_RE, "im_upload": endpoints.IM_IMAGE_UPLOAD_RE},
+            submit_routes=("im_send", "im_upload"),
+            immediate_fetch=True,
+        )
+        baseline = {"baseline_tail_msg_key": "7000000000000000501", "baseline_self_count": 1, "baseline_error_icon_count": 0}
+        after_img = {
+            "baseline_tail_msg_key": "7000000000000000520",
+            "baseline_self_count": 2,
+            "baseline_error_icon_count": 0,
+            "tail_msg": {"server_id": "7000000000000000520", "is_from_me": True, "is_sending": False, "kind": "image", "msg_type": 27},
+        }
+
+        # Step 1: ONLY im_upload returns 200 + loadingFinished (im_send has not completed yet)
+        cdp.events.extend([
+            {"method": "Network.requestWillBeSent", "params": {"requestId": "up_1", "type": "Fetch", "request": {"method": "POST", "url": "https://imagex.bytedanceapi.com/upload/v1/image"}}},
+            {"method": "Network.responseReceived", "params": {"requestId": "up_1", "type": "Fetch", "response": {"status": 200, "url": "https://imagex.bytedanceapi.com/upload/v1/image", "headers": {"content-type": "application/json"}}}},
+            {"method": "Network.loadingFinished", "params": {"requestId": "up_1", "encodedDataLength": 18}},
+        ])
+        tap.drain(cdp)
+        _, arb_xhrs_up = _extract_im_xhrs_from_tap(tap)
+        self.assertEqual(len(arb_xhrs_up), 1)
+        self.assertEqual(arb_xhrs_up[0]["route"], "im_upload")
+        v_up_only = evidence.arbitrate_chat_send("image", baseline, after_img, send_xhrs=arb_xhrs_up)
+        self.assertFalse(v_up_only["verified"])
+        self.assertEqual(v_up_only["ledger_status"], "UNKNOWN_NEED_AUDIT")
+        self.assertEqual(v_up_only["exit_code"], EXIT_UNKNOWN_AUDIT)
+
+        # Step 2: im_send completes with 200 + loadingFinished -> CONFIRMED (exit 0)
+        cdp.events.extend([
+            {"method": "Network.requestWillBeSent", "params": {"requestId": "send_1", "type": "Fetch", "request": {"method": "POST", "url": "https://imapi.douyin.com/v1/message/send"}}},
+            {"method": "Network.responseReceived", "params": {"requestId": "send_1", "type": "Fetch", "response": {"status": 200, "url": "https://imapi.douyin.com/v1/message/send", "headers": {"content-type": "application/x-protobuf"}}}},
+            {"method": "Network.loadingFinished", "params": {"requestId": "send_1", "encodedDataLength": 32}},
+        ])
+        tap.drain(cdp)
+        _, arb_xhrs_both = _extract_im_xhrs_from_tap(tap)
+        v_both = evidence.arbitrate_chat_send("image", baseline, after_img, send_xhrs=arb_xhrs_both)
+        self.assertTrue(v_both["verified"])
+        self.assertEqual(v_both["ledger_status"], "CONFIRMED")
+        self.assertEqual(v_both["exit_code"], EXIT_OK)
+
+    def test_extract_im_xhrs_handles_non_immediate_finished_pending_and_failed_record_defense(self):
+        from douyin_bot.adapters.douyin import endpoints, evidence
+        from douyin_bot.features.chat.composer_ops import _extract_im_xhrs_from_tap
+        from douyin_bot.runtime.network import CDPNetworkTap
+
+        # 1. immediate_fetch=False: pending item only yields binary 200 AFTER loadingFinished arrives
+        cdp = self._make_tap_cdp()
+        tap = CDPNetworkTap(routes={"im_send": endpoints.IM_SEND_RE}, submit_routes=("im_send",), immediate_fetch=False)
+        cdp.events.extend([
+            {"method": "Network.requestWillBeSent", "params": {"requestId": "im_lazy_1", "type": "Fetch", "request": {"method": "POST", "url": "https://imapi.douyin.com/v1/message/send"}}},
+            {"method": "Network.responseReceived", "params": {"requestId": "im_lazy_1", "type": "Fetch", "response": {"status": 200, "url": "https://imapi.douyin.com/v1/message/send"}}},
+        ])
+        tap.drain(cdp)
+        self.assertEqual(_extract_im_xhrs_from_tap(tap), ([], []))
+
+        cdp.events.append({"method": "Network.loadingFinished", "params": {"requestId": "im_lazy_1"}})
+        tap.drain(cdp)
+        summary, arb_xhrs = _extract_im_xhrs_from_tap(tap)
+        self.assertEqual(len(summary), 1)
+        self.assertTrue(arb_xhrs[0]["http_ok"] and arb_xhrs[0]["completed"] and not arb_xhrs[0]["failed"])
+
+        # 2. Defense-in-depth: an unfinished record in tap.records that later fails MUST never yield http_ok=True
+        tap2 = CDPNetworkTap(routes={"im_send": endpoints.IM_SEND_RE}, submit_routes=("im_send",), immediate_fetch=True)
+        tap2.records["im_send"].append({
+            "route": "im_send",
+            "request_id": "im_pre_1",
+            "url": "https://imapi.douyin.com/v1/message/send",
+            "http_status": 200,
+            "is_binary": True,
+            "payload": None,
+            "parse_ok": False,
+            "finished": False,
+        })
+        _, arb_inflight = _extract_im_xhrs_from_tap(tap2)
+        self.assertEqual(len(arb_inflight), 1)
+        self.assertFalse(arb_inflight[0]["http_ok"])
+        self.assertTrue(arb_inflight[0]["in_flight"])
+
+        tap2.failed_rids.add("im_pre_1")
+        _, arb_failed = _extract_im_xhrs_from_tap(tap2)
+        self.assertEqual(len(arb_failed), 1)
+        self.assertFalse(arb_failed[0]["http_ok"])
+        self.assertTrue(arb_failed[0]["failed"])
+        self.assertFalse(arb_failed[0]["rejected"])
+
+        baseline = {"baseline_tail_msg_key": "7000000000000000501", "baseline_self_count": 1, "baseline_error_icon_count": 0}
+        after = {
+            "baseline_tail_msg_key": "cid_def_1",
+            "baseline_self_count": 2,
+            "baseline_error_icon_count": 0,
+            "tail_msg": {"client_id": "cid_def_1", "is_from_me": True, "is_sending": False, "is_delivered": False, "kind": "text", "text": "兜底测试"},
+        }
+        v_fail = evidence.arbitrate_chat_send("text", baseline, after, composer_cleared=True, send_xhrs=arb_failed, expected_text="兜底测试")
+        self.assertEqual(v_fail["ledger_status"], "UNKNOWN_NEED_AUDIT")
+        self.assertEqual(v_fail["exit_code"], EXIT_UNKNOWN_AUDIT)
 
 
 if __name__ == "__main__":
