@@ -406,13 +406,13 @@ def send_chat_message(
             st = str(img_arb.get("ledger_status") or ledger.STATUS_UNKNOWN_NEED_AUDIT)
             toast_cls = img_arb.get("toast") if isinstance(img_arb.get("toast"), dict) else {}
             is_cap = int(img_arb.get("exit_code") if img_arb.get("exit_code") is not None else EXIT_UNKNOWN_AUDIT) == EXIT_CAPTCHA_OR_AUTH or bool(toast_cls.get("pause_for_human"))
-            is_rl = st == ledger.STATUS_FAILED_DEFINITE and bool(toast_cls.get("is_rate_limit") or (img_toast and safety.RATE_LIMIT_MSG_RE.search(img_toast)))
+            is_rl = st == ledger.STATUS_FAILED_DEFINITE and bool(toast_cls.get("is_rate_limited") or (img_toast and safety.RATE_LIMIT_MSG_RE.search(img_toast)))
             if not is_cap:
                 db.db_set_state("fsm_state", "IDLE", db_path=ctx.db_path)
             if modality == "image":
                 db.log_event("INFO" if (st == ledger.STATUS_CONFIRMED and not is_cap) else "WARN", "reply_image", f"chat={chat} status={st}", db_path=ctx.db_path)
             return {
-                "status": ledger.STATUS_FAILED_DEFINITE if (is_cap and st == ledger.STATUS_CONFIRMED) else st,
+                "status": st,
                 "cid": str(img_arb.get("msg_id") or "") or None,
                 "detail": str(img_arb.get("detail") or img_arb.get("reason") or st.lower())[:500],
                 "error": str(img_arb.get("reason") or ("image_send_unverified" if modality == "image" else "image_phase_not_confirmed")),
@@ -467,7 +467,7 @@ def send_chat_message(
         toast_cls = arb.get("toast") if isinstance(arb.get("toast"), dict) else {}
         raw_exit = int(arb.get("exit_code") if arb.get("exit_code") is not None else EXIT_UNKNOWN_AUDIT)
         is_cap = raw_exit == EXIT_CAPTCHA_OR_AUTH or bool(toast_cls.get("pause_for_human"))
-        is_rl = st == ledger.STATUS_FAILED_DEFINITE and bool(toast_cls.get("is_rate_limit") or (toast_text and safety.RATE_LIMIT_MSG_RE.search(toast_text)))
+        is_rl = st == ledger.STATUS_FAILED_DEFINITE and bool(toast_cls.get("is_rate_limited") or (toast_text and safety.RATE_LIMIT_MSG_RE.search(toast_text)))
         eff_exit = EXIT_CAPTCHA_OR_AUTH if is_cap else (EXIT_OK if st == ledger.STATUS_CONFIRMED else (EXIT_FAILED_DEFINITE if st == ledger.STATUS_FAILED_DEFINITE else EXIT_UNKNOWN_AUDIT))
 
         if not is_cap:

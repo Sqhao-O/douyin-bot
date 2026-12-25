@@ -1501,6 +1501,40 @@ class TestPhase5WorkflowAndSharedRuntimeHelpers(unittest.TestCase):
             fuse_check = rt_guards.check_write_fuse("share_note", db_path=db_path, send_env_file=env_file)
             self.assertEqual(fuse_check["count"], 0)
 
+            # 3. CONFIRMED receipt + post-send captcha_or_auth -> preserves STATUS_CONFIRMED, enters PAUSED_FOR_HUMAN, exits 3
+            wf_cap = rt_workflow.WriteWorkflowRunner(
+                action_type="chat_send",
+                target_key="sample_peer",
+                task_id="t_conf_cap",
+                tab_role="chat",
+                dry_run=False,
+                skip_action_gate=True,
+                park_on_exit=False,
+                db_path=db_path,
+                send_env_file=env_file,
+            )
+            res_cap, code_cap = wf_cap.run(
+                open_session=lambda _ctx: MagicMock(),
+                safety_check=lambda _ctx: {"ok": True},
+                dispatch=lambda _ctx: {"dispatched": True},
+                verify=lambda _ctx, _d: {
+                    "status": rt_ledger.STATUS_CONFIRMED,
+                    "cid": "7000000000000000988",
+                    "error": "post_send_captcha",
+                    "captcha_or_auth": True,
+                    "skip_diag": True,
+                },
+            )
+            self.assertEqual(code_cap, rt_io.EXIT_CAPTCHA_OR_AUTH)
+            self.assertFalse(res_cap["ok"])
+            self.assertTrue(res_cap["sent"])
+            self.assertEqual(res_cap["ledger_status"], rt_ledger.STATUS_CONFIRMED)
+            self.assertEqual(res_cap["fsm_state"], "PAUSED_FOR_HUMAN")
+            self.assertEqual(rt_db.db_get_state("fsm_state", db_path=db_path), "PAUSED_FOR_HUMAN")
+            row_cap = rt_ledger.get_action("t_conf_cap", "sample_peer", "chat_send", db_path=db_path)
+            self.assertEqual(row_cap["status"], rt_ledger.STATUS_CONFIRMED)
+            self.assertEqual(row_cap["cid"], "7000000000000000988")
+
     def test_issue1_network_enable_64mb_and_unfinished_fetch_no_poisoning(self):
         self.assertEqual(
             rt_config.NETWORK_ENABLE_PARAMS,

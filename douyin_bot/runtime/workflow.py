@@ -694,8 +694,24 @@ class WriteWorkflowRunner:
                 guards.record_write_fuse_event(self.fuse_action_type, target_key=fuse_tkey, db_path=ctx.db_path)
             if self.record_cooldown:
                 guards.reset_cooldown_streak_on_success(db_path=ctx.db_path)
-            result_code = EXIT_OK
-            ok_flag = True
+            if ver.get("captcha_or_auth"):
+                if not ver.get("skip_pause_log"):
+                    db.log_safety_pause(
+                        str(ver.get("pause_action") or ver.get("error") or "captcha_or_auth"),
+                        str(ver.get("pause_detail") or f"action={ctx.action_type} target={ctx.target_key}"),
+                        db_path=ctx.db_path,
+                    )
+                self._maybe_diag(
+                    ctx,
+                    "captcha_or_auth",
+                    {"error": ver.get("error")},
+                    skip_diag=bool(ver.get("skip_diag")),
+                )
+                result_code = EXIT_CAPTCHA_OR_AUTH
+                ok_flag = False
+            else:
+                result_code = EXIT_OK
+                ok_flag = True
         elif raw_status == ledger.STATUS_FAILED_DEFINITE:
             ok_flag = False
             if ver.get("rate_limited") and self.record_cooldown:
@@ -749,7 +765,7 @@ class WriteWorkflowRunner:
         result_payload = self._base_payload(ctx, started_at)
         result_payload.update({
             "ok": ok_flag,
-            "sent": ok_flag,
+            "sent": raw_status == ledger.STATUS_CONFIRMED,
             "dispatched": True,
             "ledger_status": raw_status,
             "cid": ctx.ledger_row.get("cid") if ctx.ledger_row else ver.get("cid"),
@@ -758,6 +774,8 @@ class WriteWorkflowRunner:
         })
         if not ok_flag:
             result_payload["error"] = ver.get("error") or detail_str
+        if ver.get("captcha_or_auth"):
+            result_payload["fsm_state"] = "PAUSED_FOR_HUMAN"
         if cooldown_info is not None:
             result_payload["cooldown"] = cooldown_info
             result_payload["rate_limited"] = True

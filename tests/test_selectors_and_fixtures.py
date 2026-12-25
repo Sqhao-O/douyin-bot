@@ -1342,6 +1342,95 @@ class TestAdaptersAndFixtures(unittest.TestCase):
         self.assertEqual(share_ok["polarity"], "positive")
         self.assertFalse(share_ok["is_definite_failure"])
 
+    def test_issue19_adversarial_toast_and_safety_parity(self) -> None:
+        from douyin_bot.adapters.douyin import errors as dy_errors
+        from douyin_bot.runtime import safety as rt_safety
+
+        # Positive toasts MUST NOT be killed by bare-word negative regexes
+        positive_cases = (
+            ("已发送", "chat", "action_success"),
+            ("已发送，审核中", "chat", "action_success"),
+            ("已发送，审核中", "comment", "action_success"),
+            ("已发送，审核中", "share", "share_success"),
+            ("发送成功", "chat", "action_success"),
+            ("已分享", "share", "share_success"),
+            ("分享成功", "share", "share_success"),
+        )
+        for text, domain, expected_cat in positive_cases:
+            cls = classify_toast(text, domain=domain)
+            self.assertEqual(cls["polarity"], "positive", msg=(text, domain))
+            self.assertEqual(cls["category"], expected_cat, msg=(text, domain))
+            self.assertFalse(cls["is_definite_failure"], msg=(text, domain))
+            self.assertFalse(cls["pause_for_human"], msg=(text, domain))
+            self.assertFalse(cls["is_rate_limited"], msg=(text, domain))
+            tr = rt_safety.translate_douyin_error(None, toast_text=text, action=domain)
+            self.assertEqual(tr["error_category"], "unknown", msg=(text, domain))
+            self.assertFalse(tr["pause_for_human"], msg=(text, domain))
+
+        # Neutral / non-negative toasts MUST NOT trigger content_blocked, captcha_required, or chat_rejected
+        neutral_cases = (
+            ("审核通过", "comment"),
+            ("已提交审核", "comment"),
+            ("验证通过", "chat"),
+            ("验证成功", "generic"),
+            ("身份已验证", "generic"),
+            ("已验证", "generic"),
+            ("verify ok", "generic"),
+            ("你们已成为互关好友", "chat"),
+            ("请友善发言", "comment"),
+            ("文明友善发言", "comment"),
+        )
+        for text, domain in neutral_cases:
+            cls = classify_toast(text, domain=domain)
+            self.assertEqual(cls["polarity"], "neutral", msg=(text, domain))
+            self.assertFalse(cls["is_definite_failure"], msg=(text, domain))
+            self.assertFalse(cls["pause_for_human"], msg=(text, domain))
+            self.assertFalse(cls["is_rate_limited"], msg=(text, domain))
+            tr = rt_safety.translate_douyin_error(None, toast_text=text, action=domain)
+            self.assertEqual(tr["error_category"], "unknown", msg=(text, domain))
+            self.assertFalse(tr["pause_for_human"], msg=(text, domain))
+
+        # Compound positive + explicit captcha toast: captcha pause STILL takes priority
+        compound = classify_toast("发送成功，请完成安全验证", domain="chat")
+        self.assertEqual(compound["polarity"], "negative")
+        self.assertEqual(compound["category"], "captcha_required")
+        self.assertTrue(compound["pause_for_human"])
+        self.assertTrue(compound["is_definite_failure"])
+
+        # Real negative / pause / rate-limited cases: ZERO false negatives in BOTH classify_toast and runtime.safety
+        negative_cases = (
+            ("请完成安全验证", "chat", "captcha_required", True, False),
+            ("向右拖动滑块", "chat", "captcha_required", True, False),
+            ("需要验证码", "comment", "captcha_required", True, False),
+            ("触发风控", "generic", "captcha_required", True, False),
+            ("captcha required", "generic", "captcha_required", True, False),
+            ("verify required", "generic", "captcha_required", True, False),
+            ("verify failed", "generic", "captcha_required", True, False),
+            ("评论包含敏感词，审核未通过", "comment", "content_blocked", False, False),
+            ("内容违规，违反社区规范", "comment", "content_blocked", False, False),
+            ("对方未关注你，最多发送1条", "chat", "blocked_by_user", False, False),
+            ("仅互关好友可私信", "chat", "blocked_by_user", False, False),
+            ("成为互关好友后才能发送", "chat", "blocked_by_user", False, False),
+            ("操作过于频繁，请稍后再试", "chat", "rate_limited", False, True),
+        )
+        for text, domain, expected_cat, expected_pause, expected_rl in negative_cases:
+            cls = classify_toast(text, domain=domain)
+            self.assertEqual(cls["polarity"], "negative", msg=(text, domain))
+            self.assertEqual(cls["category"], expected_cat, msg=(text, domain))
+            self.assertTrue(cls["is_definite_failure"], msg=(text, domain))
+            self.assertEqual(cls["pause_for_human"], expected_pause, msg=(text, domain))
+            self.assertEqual(cls["is_rate_limited"], expected_rl, msg=(text, domain))
+            tr = rt_safety.translate_douyin_error(None, toast_text=text, action=domain)
+            self.assertEqual(tr["error_category"], expected_cat, msg=(text, domain))
+            self.assertEqual(tr["pause_for_human"], expected_pause, msg=(text, domain))
+
+        # Direct CHAT_REJECT_TOAST_RE guard: rejects restriction phrases, never bare mutual-friend welcome
+        self.assertIsNone(dy_errors.CHAT_REJECT_TOAST_RE.search("你们已成为互关好友"))
+        self.assertIsNotNone(dy_errors.CHAT_REJECT_TOAST_RE.search("仅互关好友可私信"))
+        self.assertIsNotNone(dy_errors.CHAT_REJECT_TOAST_RE.search("成为互关好友后才能发送"))
+        self.assertIsNotNone(dy_errors.CHAT_REJECT_TOAST_RE.search("互关好友才可私信"))
+        self.assertIsNotNone(dy_errors.CHAT_REJECT_TOAST_RE.search("对方未关注你，最多发送1条"))
+
     def test_evidence_arbiter_never_lets_rgb_veto_authoritative_tiers(self) -> None:
         # Tier A (XHR=0) + Tier B (no-digged) + Tier D contradictory red RGB -> STILL reliable=True, degraded_warning!
         res = arbitrate_work_react_state(

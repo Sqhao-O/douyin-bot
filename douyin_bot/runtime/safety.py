@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import re
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, FrozenSet, List, Optional, Tuple
 
 from . import config
 from .cdp import VISIBLE_LOGIN_MODAL_JS, is_transient_nav_error
@@ -30,15 +30,20 @@ RATE_LIMIT_MSG_RE = re.compile(
     r"频繁|太快|手速|稍后再试|操作过快|休息一下|限流|rate\s*limit|too\s*fast|too\s*many",
     re.IGNORECASE,
 )
-AUTH_ERROR_CODES = {8, 9, 2002, 2003, 2145, 2146, 3001, 3002, 10008, 10009}
-RATE_LIMIT_ERROR_CODES = {2032, 2154, 2155, 2166, 3002057, 3002060, 3009007, 3009008}
+AUTH_ERROR_CODES: FrozenSet[int] = frozenset({8, 9, 2002, 2003, 2145, 2146, 3001, 3002, 10008, 10009})
+RATE_LIMIT_ERROR_CODES: FrozenSet[int] = frozenset(
+    {2032, 2154, 2155, 2166, 3002057, 3002060, 3009007, 3009008}
+)
+RESTRICTED_COMMENT_CODES: FrozenSet[int] = frozenset({2149, 3002039, 3002122, 3002123, 3002124})
 
 _EXPLICIT_CAPTCHA_RE = re.compile(
-    r"滑块|安全验证|安全校验|人机验证|请完成.*验证|验证后继续|请验证|触发验证|captcha",
+    r"滑块|安全验证|安全校验|人机验证|请完成.*验证|验证后继续|请验证|触发验证|"
+    r"captcha|verify\s*(?:required|failed)",
     re.IGNORECASE,
 )
 _CAPTCHA_VERIFY_RE = re.compile(
-    r"滑块|安全验证|安全校验|人机|风控|请完成.*验证|验证后继续|验证码|验证|captcha|verify",
+    r"滑块|安全验证|安全校验|人机|风控|请完成.*验证|验证后继续|验证码|"
+    r"需要验证|触发验证|请验证|验证失败|captcha|verify\s*(?:required|failed)",
     re.IGNORECASE,
 )
 _AUTH_LOGIN_RE = re.compile(
@@ -47,17 +52,26 @@ _AUTH_LOGIN_RE = re.compile(
     re.IGNORECASE,
 )
 _PERMISSION_TEXT_RE = re.compile(
-    r"关闭评论|限制评论|评论权限|仅好友|仅互关|互关朋友|不能评论|无法评论|不允许评论|"
-    r"禁止评论|作者已关闭|作者限制|无权(?:评论|操作)|评论已关闭|permission\s*denied",
+    r"作者已关闭评论|评论已关闭|已关闭评论|评论功能已关闭|"
+    r"仅互关(?:朋友|好友)?可评论|仅好友可评论|仅作者关注的人可评论|仅互关可评论|仅朋友可评论|"
+    r"作者限制评论|作者已限制评论|作者设置了评论权限|"
+    r"由于作者隐私设置[，, ]*无法评论|当前作品暂不支持评论|暂不支持评论|暂不可评论|暂时无法评论|"
+    r"不能评论|无法评论|不允许评论|禁止评论|无权(?:评论|操作)|permission\s*denied",
     re.IGNORECASE,
 )
 _BLOCKED_PRIVACY_RE = re.compile(
-    r"拉黑|黑名单|隐私设置|私密账号|对方设置|已将你|无法关注|无法私信|无法互动|blocked|privacy",
+    r"拉黑|黑名单|隐私设置|私密账号|对方设置|已将你|无法关注|无法私信|无法互动|"
+    r"拒绝接收|拒收|对方已关闭私信|对方未关注你|非互关|"
+    r"仅互关好友|成为互关好友后|互关好友才可|"
+    r"最多发送\d+条|只能发送\d+条|blocked|privacy",
     re.IGNORECASE,
 )
 _CONTENT_BLOCKED_RE = re.compile(
-    r"敏感词|敏感内容|违规|违禁|审核|不符合.*规范|包含不当|内容.*限制|友善发言|不合规|"
-    r"社区规范|content\s*blocked|sensitive",
+    r"敏感词|敏感内容|违规|违禁|"
+    r"审核不通过|审核未通过|未通过审核|触发.*审核|审核限制|审核失败|内容审核失败|"
+    r"不符合.*规范|包含不当|内容.*限制|不合规|"
+    r"违反.*社区规范|违反.*友善|友善发言.*限制|"
+    r"content\s*blocked|sensitive",
     re.IGNORECASE,
 )
 _TARGET_MISSING_RE = re.compile(
@@ -100,19 +114,19 @@ DOUYIN_ERROR_MAP: Dict[int, Dict[str, Any]] = {
     # Content moderation / sensitive content
     3002043: {
         "error_category": "content_blocked",
-        "human_message": "评论内容触发平台审核限制，请调整文案",
+        "human_message": "内容触发平台审核限制，请调整文案",
         "retryable": False,
         "pause_for_human": False,
     },
     3002044: {
         "error_category": "content_blocked",
-        "human_message": "评论内容触发平台审核限制，请调整文案",
+        "human_message": "内容触发平台审核限制，请调整文案",
         "retryable": False,
         "pause_for_human": False,
     },
     3002050: {
         "error_category": "content_blocked",
-        "human_message": "评论内容触发平台审核限制，请调整文案",
+        "human_message": "内容触发平台审核限制，请调整文案",
         "retryable": False,
         "pause_for_human": False,
     },
@@ -506,7 +520,7 @@ def translate_douyin_error(
                 "error_category": "content_blocked",
                 "error_code": code,
                 "human_message": _format_heuristic_message(
-                    "评论内容触发平台审核限制，请调整文案", detail_fallback
+                    "内容触发平台审核限制，请调整文案", detail_fallback
                 ),
                 "retryable": False,
                 "pause_for_human": False,
@@ -739,6 +753,7 @@ __all__ = [
     "RATE_LIMIT_MSG_RE",
     "AUTH_ERROR_CODES",
     "RATE_LIMIT_ERROR_CODES",
+    "RESTRICTED_COMMENT_CODES",
     "DOUYIN_ERROR_MAP",
     "translate_douyin_error",
     "capture_visible_toast",
