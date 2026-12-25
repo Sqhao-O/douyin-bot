@@ -11,6 +11,7 @@ When `bin/run-with-lock.sh` is unavailable (e.g. standalone wheel installation),
 from __future__ import annotations
 
 import argparse
+import contextlib
 import errno
 import json
 import os
@@ -19,9 +20,95 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Any, List, Optional, Set
+from typing import Any, Dict, Iterator, List, Optional, Set, Union
 
 from . import config
+from .io_contract import EXIT_LOCK_BUSY
+
+_HELD_LOCKFILES: Set[str] = set()
+
+
+def _assert_posix() -> None:
+    if os.name == "nt":
+        raise RuntimeError(
+            "Native Win32 Python is unsupported by design; run douyin-bot inside WSL2 (Ubuntu/Debian) "
+            "for full native POSIX compatibility."
+        )
+
+
+def _resolve_lockfile_key(lockfile: Union[str, Path]) -> str:
+    p = Path(lockfile).expanduser()
+    try:
+        return str(p.resolve())
+    except OSError:
+        return os.path.abspath(str(p))
+
+
+def resolve_lockfile(lockfile: Optional[Union[str, Path]] = None) -> Path:
+    """Resolve effective POSIX lockfile path from explicit arg, env, or config default."""
+    raw = (
+        str(lockfile)
+        if lockfile is not None and str(lockfile).strip()
+        else (
+            config._read_env("DOUYIN_BOT_LOCKFILE", legacy="SEESTARS_LOCKFILE", default="")
+            or config.DEFAULT_LOCKFILE
+        )
+    )
+    return Path(raw).expanduser()
+
+
+def read_lock_holder(lockfile: Union[str, Path]) -> Dict[str, Any]:
+    """Read structured holder metadata (`cmd`, `started_at`, `pid`, `owner`, ...) from `<lockfile>.meta`."""
+    meta_path = Path(f"{lockfile}.meta")
+    if not meta_path.is_file():
+        return {"cmd": "", "started_at": ""}
+    try:
+        raw = meta_path.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return {"cmd": "", "started_at": ""}
+    if not raw:
+        return {"cmd": "", "started_at": ""}
+    try:
+        parsed = json.loads(raw)
+        if isinstance(parsed, dict):
+            out = dict(parsed)
+            out["cmd"] = str(out.get("cmd") or "")
+            out["started_at"] = str(out.get("started_at") or "")
+            return out
+    except (ValueError, TypeError):
+        pass
+    return {"raw": raw, "cmd": "", "started_at": ""}
+
+
+def _write_lock_meta(meta_path: Path, payload: Dict[str, Any]) -> None:
+    tmp_meta = Path(f"{meta_path}.tmp.{os.getpid()}")
+    meta_json = json.dumps(payload, ensure_ascii=False)
+    fd = os.open(str(tmp_meta), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        mf = os.fdopen(fd, "w", encoding="utf-8")
+    except BaseException:
+        os.close(fd)
+        tmp_meta.unlink(missing_ok=True)
+        raise
+    try:
+        with mf:
+            mf.write(meta_json + "\n")
+        tmp_meta.replace(meta_path)
+    except BaseException:
+        try:
+            tmp_meta.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+class LockBusyError(RuntimeError):
+    """Raised when an exclusive POSIX file lock is busy or times out waiting."""
+
+    def __init__(self, payload: Dict[str, Any]) -> None:
+        self.payload = payload
+        self.exit_code = int(payload.get("exit_code", EXIT_LOCK_BUSY))
+        super().__init__(str(payload.get("detail") or payload.get("error") or "lock_busy"))
 
 
 def _read_ppid_proc(pid: int) -> Optional[int]:
@@ -100,11 +187,9 @@ def is_already_under_lock(
     if config._read_env(config.LOCK_ENV_FLAG, legacy=config.LEGACY_LOCK_ENV_FLAGS, default="") == "1":
         return True
 
-    lf = (
-        lockfile
-        or config._read_env("DOUYIN_BOT_LOCKFILE", legacy="SEESTARS_LOCKFILE", default="")
-        or config.DEFAULT_LOCKFILE
-    )
+    lf = str(resolve_lockfile(lockfile))
+    if _resolve_lockfile_key(lf) in _HELD_LOCKFILES:
+        return True
     meta_path = Path(f"{lf}.meta")
     if not meta_path.exists():
         return False
@@ -121,11 +206,7 @@ def is_already_under_lock(
 
 def _try_lock_file_nonblocking(fh: Any) -> bool:
     """Acquire an exclusive non-blocking POSIX file lock on open file object `fh` (Linux / macOS / WSL2)."""
-    if os.name == "nt":
-        raise RuntimeError(
-            "Native Win32 Python is unsupported by design; run douyin-bot inside WSL2 (Ubuntu/Debian) "
-            "for full native POSIX compatibility."
-        )
+    _assert_posix()
 
     import fcntl
 
@@ -139,33 +220,133 @@ def _try_lock_file_nonblocking(fh: Any) -> bool:
 
 
 def acquire_file_lock(
-    lockfile: Path,
+    lockfile: Union[Path, str],
     wait_sec: Optional[float] = None,
 ) -> Optional[Any]:
     """
     Acquire an exclusive POSIX file lock on `lockfile` (Linux / macOS / WSL2).
     Returns the open file handle (caller keeps open until unlock) or None if busy/timed out.
     """
-    if os.name == "nt":
-        raise RuntimeError(
-            "Native Win32 Python is unsupported by design; run douyin-bot inside WSL2 (Ubuntu/Debian) "
-            "for full native POSIX compatibility."
-        )
-    lockfile.parent.mkdir(parents=True, exist_ok=True)
-    fh = open(lockfile, "a+", encoding="utf-8")
-    wait_mode = wait_sec is not None
+    _assert_posix()
+    lock_path = Path(lockfile)
+    wait_mode = wait_sec is not None and float(wait_sec) > 0.0
     deadline = time.monotonic() + max(0.0, float(wait_sec or 0.0))
-    while True:
-        if _try_lock_file_nonblocking(fh):
-            return fh
-        if not wait_mode:
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fh = open(lock_path, "a+", encoding="utf-8")
+    try:
+        while True:
+            if _try_lock_file_nonblocking(fh):
+                return fh
+            if not wait_mode:
+                fh.close()
+                return None
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                fh.close()
+                return None
+            time.sleep(min(0.05, max(0.005, rem)))
+    except BaseException:
+        fh.close()
+        raise
+
+
+@contextlib.contextmanager
+def hold_file_lock(
+    owner: str,
+    *,
+    wait_sec: Optional[float] = 60.0,
+    timeout_sec: Optional[float] = 180.0,
+    lockfile: Optional[Union[str, Path]] = None,
+    cmd_summary: Optional[str] = None,
+    env_flag: str = config.LOCK_ENV_FLAG,
+) -> Iterator[Dict[str, Any]]:
+    """
+    Unified in-process POSIX file lock context manager with automatic re-entrancy.
+
+    - Re-enters cleanly without deadlocking if already under lock (env flag, in-process lock,
+      or ancestor PID in `<lockfile>.meta`).
+    - Sets `DOUYIN_BOT_LOCKED=1` while held (restoring prior env on exit) so nested
+      `ensure_locked()` calls short-circuit with zero `os.execve()` overhead.
+    - Raises `LockBusyError` (with `exit_code=75` and structured `holder` metadata) on contention.
+    - Guarantees zero leaked file descriptors on normal exit, SystemExit, or exception.
+    """
+    _assert_posix()
+    lf_path = resolve_lockfile(lockfile)
+    if is_already_under_lock(lockfile=str(lf_path), env_flag=env_flag):
+        prev_env = os.environ.get(config.LOCK_ENV_FLAG)
+        os.environ[config.LOCK_ENV_FLAG] = "1"
+        try:
+            yield {"acquired": False, "reentrant": True, "lockfile": str(lf_path), "owner": owner}
+        finally:
+            if prev_env is None:
+                os.environ.pop(config.LOCK_ENV_FLAG, None)
+            else:
+                os.environ[config.LOCK_ENV_FLAG] = prev_env
+        return
+
+    wait_val = None if wait_sec is None else max(0.0, float(wait_sec))
+    mode = "wait" if (wait_val is not None and wait_val > 0.0) else "nonblock"
+    effective_wait = wait_val if mode == "wait" else None
+
+    fh = acquire_file_lock(lf_path, wait_sec=effective_wait)
+    if fh is None:
+        holder = read_lock_holder(lf_path)
+        now_iso = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+        err_name = "lock_wait_timeout" if mode == "wait" else "lock_busy"
+        holder_desc = json.dumps(holder, ensure_ascii=False)
+        msg = (
+            f"[douyin-bot-lock] 等待锁超时 ({wait_val}s)，放弃执行 (now={now_iso}, holder={holder_desc})"
+            if mode == "wait"
+            else f"[douyin-bot-lock] 互斥锁正被占用，放弃执行 (now={now_iso}, holder={holder_desc})"
+        )
+        raise LockBusyError(
+            {
+                "ok": False,
+                "error": err_name,
+                "exit_code": EXIT_LOCK_BUSY,
+                "owner": owner,
+                "mode": mode,
+                "wait_sec": wait_val,
+                "holder": holder,
+                "detail": msg,
+            }
+        )
+
+    lf_key = _resolve_lockfile_key(lf_path)
+    meta_path = Path(f"{lf_path}.meta")
+    started_at = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+    meta = {
+        "pid": os.getpid(),
+        "owner": owner,
+        "mode": mode,
+        "wait_sec": wait_val,
+        "timeout_sec": timeout_sec,
+        "started_at": started_at,
+        "cmd": cmd_summary or owner,
+    }
+    prev_env = os.environ.get(config.LOCK_ENV_FLAG)
+    meta_written = False
+    try:
+        _write_lock_meta(meta_path, meta)
+        meta_written = True
+        _HELD_LOCKFILES.add(lf_key)
+        os.environ[config.LOCK_ENV_FLAG] = "1"
+        yield {"acquired": True, "reentrant": False, "lockfile": str(lf_path), "owner": owner, "meta": meta}
+    finally:
+        if prev_env is None:
+            os.environ.pop(config.LOCK_ENV_FLAG, None)
+        else:
+            os.environ[config.LOCK_ENV_FLAG] = prev_env
+        _HELD_LOCKFILES.discard(lf_key)
+        if meta_written:
+            try:
+                meta_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        try:
             fh.close()
-            return None
-        rem = deadline - time.monotonic()
-        if rem <= 0:
-            fh.close()
-            return None
-        time.sleep(min(0.05, max(0.005, rem)))
+        except OSError:
+            pass
 
 
 def ensure_locked(
@@ -179,11 +360,7 @@ def ensure_locked(
     lock_wrapper: Optional[str] = None,
 ) -> None:
     """Re-exec through run-with-lock.sh (or pure-Python POSIX lock module if installed as wheel)."""
-    if os.name == "nt":
-        raise RuntimeError(
-            "Native Win32 Python is unsupported by design; run douyin-bot inside WSL2 (Ubuntu/Debian) "
-            "for full native POSIX compatibility."
-        )
+    _assert_posix()
     if is_already_under_lock(lockfile=lockfile, env_flag=env_flag):
         return
     wrapper = lock_wrapper or config.LOCK_WRAPPER
@@ -313,8 +490,8 @@ def _run_python_lock_cli(raw_argv: Optional[List[str]] = None) -> int:
         cmd_summary = f"{target_cmd[0]} {target_cmd[1]}"
 
     try:
-        tmp_meta = Path(f"{meta_path}.tmp.{os.getpid()}")
-        meta_payload = json.dumps(
+        _write_lock_meta(
+            meta_path,
             {
                 "pid": os.getpid(),
                 "owner": owner,
@@ -324,12 +501,7 @@ def _run_python_lock_cli(raw_argv: Optional[List[str]] = None) -> int:
                 "started_at": now_iso,
                 "cmd": cmd_summary,
             },
-            ensure_ascii=False,
         )
-        fd = os.open(str(tmp_meta), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as mf:
-            mf.write(meta_payload + "\n")
-        tmp_meta.replace(meta_path)
 
         proc = subprocess.Popen(target_cmd, shell=False)
         try:
@@ -377,9 +549,13 @@ def _run_python_lock_cli(raw_argv: Optional[List[str]] = None) -> int:
 
 
 __all__ = [
+    "LockBusyError",
+    "resolve_lockfile",
+    "read_lock_holder",
     "get_ancestor_pids",
     "is_already_under_lock",
     "acquire_file_lock",
+    "hold_file_lock",
     "ensure_locked",
 ]
 

@@ -245,6 +245,176 @@ class TestPhase0CrossPlatformLock(unittest.TestCase):
                 self.assertTrue(rt_lock.is_already_under_lock(lockfile="/tmp/nonexistent-lock-xyz", env_flag="DOUYIN_CTL_LOCKED"))
         self.assertIn("DEPRECATED", err_buf.getvalue())
 
+    def test_hold_file_lock_reentrancy_env_restoration_meta_and_zero_resource_warning(self):
+        with tempfile.TemporaryDirectory() as td:
+            lf = Path(td) / "patrol.lock"
+            meta_path = Path(f"{lf}.meta")
+            clean_env = {"DOUYIN_BOT_LOCKFILE": str(lf)}
+            with warnings.catch_warnings():
+                warnings.simplefilter("error", ResourceWarning)
+                with patch.dict(os.environ, clean_env, clear=False), \
+                     patch.object(os, "execve", side_effect=AssertionError("must not execve while locked")):
+                    os.environ.pop("DOUYIN_BOT_LOCKED", None)
+                    with rt_lock.hold_file_lock(
+                        owner="check-inbox",
+                        wait_sec=1.0,
+                        timeout_sec=120.0,
+                        lockfile=lf,
+                        cmd_summary="douyin-ctl check-inbox",
+                    ) as outer:
+                        self.assertTrue(outer["acquired"])
+                        self.assertFalse(outer["reentrant"])
+                        self.assertEqual(os.environ.get("DOUYIN_BOT_LOCKED"), "1")
+                        self.assertTrue(meta_path.is_file())
+                        self.assertEqual(meta_path.stat().st_mode & 0o777, 0o600)
+                        meta = rt_lock.read_lock_holder(lf)
+                        self.assertEqual(meta["pid"], os.getpid())
+                        self.assertEqual(meta["cmd"], "douyin-ctl check-inbox")
+                        self.assertTrue(meta["started_at"])
+
+                        # Nested in-process hold_file_lock re-enters without deadlocking
+                        with rt_lock.hold_file_lock(
+                            owner="canary",
+                            wait_sec=0.0,
+                            lockfile=lf,
+                            cmd_summary="douyin-ctl canary",
+                        ) as inner:
+                            self.assertFalse(inner["acquired"])
+                            self.assertTrue(inner["reentrant"])
+                            # Inner ensure_locked() no-ops without os.execve()
+                            rt_lock.ensure_locked(owner="read", lockfile=str(lf))
+                        # Inner exit must NOT unlink outer's meta or clear lock env
+                        self.assertTrue(meta_path.is_file())
+                        self.assertEqual(os.environ.get("DOUYIN_BOT_LOCKED"), "1")
+
+                    # Outer exit restores env, unlinks meta, and closes fd cleanly
+                    self.assertNotIn("DOUYIN_BOT_LOCKED", os.environ)
+                    self.assertFalse(meta_path.exists())
+                gc.collect()
+
+    def test_hold_file_lock_releases_cleanly_on_system_exit_and_exception(self):
+        with tempfile.TemporaryDirectory() as td:
+            lf = Path(td) / "patrol.lock"
+            meta_path = Path(f"{lf}.meta")
+            with warnings.catch_warnings():
+                warnings.simplefilter("error", ResourceWarning)
+                with patch.dict(os.environ, {"DOUYIN_BOT_LOCKFILE": str(lf)}, clear=False):
+                    os.environ.pop("DOUYIN_BOT_LOCKED", None)
+                    with self.assertRaises(SystemExit) as cm:
+                        with rt_lock.hold_file_lock(owner="say", wait_sec=0.0, lockfile=lf, cmd_summary="douyin-ctl say"):
+                            self.assertTrue(meta_path.is_file())
+                            raise SystemExit(0)
+                    self.assertEqual(cm.exception.code, 0)
+                    self.assertFalse(meta_path.exists())
+                    self.assertNotIn("DOUYIN_BOT_LOCKED", os.environ)
+
+                    # Lock is immediately acquirable again
+                    fh = rt_lock.acquire_file_lock(lf, wait_sec=0.0)
+                    self.assertIsNotNone(fh)
+                    fh.close()
+
+                    # read_lock_holder handles missing and non-JSON meta gracefully
+                    self.assertEqual(rt_lock.read_lock_holder(lf), {"cmd": "", "started_at": ""})
+                    meta_path.write_text("legacy-plain-holder\n", encoding="utf-8")
+                    self.assertEqual(
+                        rt_lock.read_lock_holder(lf),
+                        {"raw": "legacy-plain-holder", "cmd": "", "started_at": ""},
+                    )
+                    meta_path.unlink()
+
+                    # Contender with wait_sec > 0 acquires lock cleanly once holder releases
+                    import threading
+                    fh_hold = rt_lock.acquire_file_lock(lf, wait_sec=0.0)
+                    self.assertIsNotNone(fh_hold)
+                    def _release_soon():
+                        import time as _t
+                        _t.sleep(0.15)
+                        fh_hold.close()
+                    t = threading.Thread(target=_release_soon)
+                    t.start()
+                    try:
+                        with rt_lock.hold_file_lock(owner="waiter", wait_sec=2.0, lockfile=lf, cmd_summary="douyin-ctl status") as info:
+                            self.assertTrue(info["acquired"])
+                            self.assertFalse(info["reentrant"])
+                    finally:
+                        t.join(timeout=3.0)
+                gc.collect()
+
+    def test_cli_dispatch_acquires_lock_for_chat_canary_park_and_delegates_without_execve(self):
+        ctl = _load_douyin_ctl()
+        from douyin_bot.features.read import aweme as read_aweme
+
+        with tempfile.TemporaryDirectory() as td:
+            lf = Path(td) / "patrol.lock"
+            meta_path = Path(f"{lf}.meta")
+            observed: list = []
+
+            def _make_spy(name: str):
+                def _spy(_args):
+                    meta = rt_lock.read_lock_holder(lf)
+                    observed.append((name, os.environ.get("DOUYIN_BOT_LOCKED"), meta.get("cmd"), meta.get("started_at"), meta_path.is_file()))
+                    ctl.out_json({"ok": True, "spy": name})
+                return _spy
+
+            targets = [
+                (["check-inbox"], "cmd_check_inbox", "douyin-ctl check-inbox"),
+                (["read-chat", "示例群聊"], "cmd_read_chat", "douyin-ctl read-chat"),
+                (["reply", "--chat", "示例好友", "--text", "私密内容"], "cmd_reply", "douyin-ctl reply"),
+                (["say", "示例好友", "私密内容"], "cmd_reply", "douyin-ctl say"),
+                (["chat-react", "示例好友", "--emoji", "赞"], "cmd_chat_react", "douyin-ctl chat-react"),
+                (["chat-recall", "示例好友"], "cmd_chat_recall", "douyin-ctl chat-recall"),
+                (["dm-user", "MS4wLjABAAAA_test_user"], "cmd_dm_user", "douyin-ctl dm-user"),
+                (["park-work"], "cmd_park_work", "douyin-ctl park-work"),
+                (["status"], "cmd_status", "douyin-ctl status"),
+                (["ensure-chat"], "cmd_ensure_chat", "douyin-ctl ensure-chat"),
+                (["account", "bind"], "cmd_account", "douyin-ctl account bind"),
+                (["account", "status"], "cmd_account", "douyin-ctl account status"),
+            ]
+            with patch.dict(os.environ, {"DOUYIN_BOT_LOCKFILE": str(lf)}, clear=False):
+                os.environ.pop("DOUYIN_BOT_LOCKED", None)
+                for argv, fn_name, expected_cmd in targets:
+                    observed.clear()
+                    out_buf = io.StringIO()
+                    with patch.object(ctl, fn_name, _make_spy(argv[0])), \
+                         patch("sys.stdout", out_buf):
+                        with self.assertRaises(SystemExit) as cm:
+                            ctl.main(argv)
+                    self.assertEqual(cm.exception.code, 0, msg=argv)
+                    self.assertEqual(len(observed), 1, msg=argv)
+                    _n, env_val, meta_cmd, started_at, meta_exists = observed[0]
+                    self.assertEqual(env_val, "1", msg=argv)
+                    self.assertEqual(meta_cmd, expected_cmd, msg=argv)
+                    self.assertTrue(started_at, msg=argv)
+                    self.assertTrue(meta_exists, msg=argv)
+                    # Private message body / chat name must NEVER leak into lock meta
+                    self.assertNotIn("私密内容", meta_cmd or "")
+                    self.assertNotIn("示例好友", meta_cmd or "")
+                    # Meta cleaned up after exit
+                    self.assertFalse(meta_path.exists(), msg=argv)
+
+                # canary acquires lock too
+                observed.clear()
+                out_buf = io.StringIO()
+                with patch.object(ctl.canary_runner, "cmd_canary", _make_spy("canary")), \
+                     patch("sys.stdout", out_buf):
+                    with self.assertRaises(SystemExit) as cm:
+                        ctl.main(["canary", "--suite", "core"])
+                self.assertEqual(cm.exception.code, 0)
+                self.assertEqual(observed[0][1], "1")
+                self.assertEqual(observed[0][2], "douyin-ctl canary")
+                self.assertFalse(meta_path.exists())
+
+                # Delegated `comments` acquires in-process lock and inner ensure_locked() NEVER calls os.execve()
+                out_buf = io.StringIO()
+                with patch.object(read_aweme, "run_comments", return_value=({"ok": True, "comments": []}, 0)), \
+                     patch.object(os, "execve", side_effect=AssertionError("delegated command must not re-exec")), \
+                     patch("sys.stdout", out_buf):
+                    with self.assertRaises(SystemExit) as cm:
+                        ctl.main(["comments", "7000000000000000001"])
+                self.assertEqual(cm.exception.code, 0)
+                self.assertTrue(json.loads(out_buf.getvalue())["ok"])
+                self.assertFalse(meta_path.exists())
+
 
 class TestPhase1CDPClientZeroRuntimeEnable(unittest.TestCase):
     def _make_stub_client(self, responder):
