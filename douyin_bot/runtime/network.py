@@ -208,6 +208,7 @@ class CDPNetworkTap:
         self.finished: Set[str] = set()
         self.fetched: Set[str] = set()
         self.ignored_rids: Set[str] = set()
+        self.failed_rids: Set[str] = set()
 
         self.requests: Dict[str, List[Dict[str, Any]]] = {k: [] for k in self._matchers}
         self.records: Dict[str, List[Dict[str, Any]]] = {k: [] for k in self._matchers}
@@ -233,6 +234,12 @@ class CDPNetworkTap:
         return False
 
     def reset_route(self, route: str) -> None:
+        route_rids: Set[str] = set()
+        for bucket in (self.requests, self.records, self.failures):
+            for item in bucket.get(route, ()):
+                rid = item.get("request_id")
+                if rid:
+                    route_rids.add(rid)
         if route in self.requests:
             self.requests[route].clear()
         if route in self.records:
@@ -243,14 +250,18 @@ class CDPNetworkTap:
             self.failures[route].clear()
         for rid in [r for r, meta in self.pending.items() if meta.get("route") == route]:
             self.pending.pop(rid, None)
+            route_rids.add(rid)
+        for rid in route_rids:
             self.finished.discard(rid)
             self.fetched.discard(rid)
+            self.failed_rids.discard(rid)
 
     def reset_all(self) -> None:
         self.pending.clear()
         self.finished.clear()
         self.fetched.clear()
         self.ignored_rids.clear()
+        self.failed_rids.clear()
         for bucket in (self.requests, self.records, self.payloads, self.failures):
             for lst in bucket.values():
                 lst.clear()
@@ -306,7 +317,7 @@ class CDPNetworkTap:
         return is_binary, is_b64, raw_len, preview, parsed_objs
 
     def _fetch_body_now(self, cdp: Any, rid: str) -> int:
-        if rid in self.fetched or rid in self.ignored_rids:
+        if rid in self.fetched or rid in self.ignored_rids or rid in self.failed_rids:
             return 0
         meta = self.pending.get(rid)
         if not meta:
@@ -436,7 +447,7 @@ class CDPNetworkTap:
 
         if m == "Network.responseReceived":
             rid = params.get("requestId")
-            if not rid or rid in self.ignored_rids:
+            if not rid or rid in self.ignored_rids or rid in self.failed_rids:
                 return 0
             req_type = str(params.get("type") or "")
             if self._should_ignore_type(req_type):
@@ -471,7 +482,7 @@ class CDPNetworkTap:
 
         if m == "Network.loadingFinished":
             rid = params.get("requestId")
-            if not rid or rid in self.ignored_rids or rid not in self.pending:
+            if not rid or rid in self.ignored_rids or rid in self.failed_rids or rid not in self.pending:
                 return 0
             try:
                 fin_enc = int(params.get("encodedDataLength") or 0)
@@ -490,15 +501,19 @@ class CDPNetworkTap:
 
         if m == "Network.loadingFailed":
             rid = params.get("requestId")
-            if rid and rid not in self.ignored_rids and rid in self.pending:
-                route = self.pending[rid]["route"]
-                self.failures[route].append({
-                    "route": route,
-                    "request_id": rid,
-                    "url": self.pending[rid]["url"].split("?")[0],
-                    "error_text": params.get("errorText") or "",
-                    "canceled": bool(params.get("canceled")),
-                })
+            if rid and rid not in self.ignored_rids:
+                self.failed_rids.add(rid)
+                self.finished.discard(rid)
+                meta = self.pending.pop(rid, None)
+                if meta is not None:
+                    route = meta["route"]
+                    self.failures[route].append({
+                        "route": route,
+                        "request_id": rid,
+                        "url": meta["url"].split("?")[0],
+                        "error_text": params.get("errorText") or "",
+                        "canceled": bool(params.get("canceled")),
+                    })
             return 0
 
         return 0
@@ -521,7 +536,11 @@ class CDPNetworkTap:
     def collect(self, cdp: Any, include_unfinished_submit: bool = False) -> int:
         """Drain events and fetch any finished (or optional unfinished submit) bodies."""
         newly_captured = self.drain(cdp)
-        rids = [rid for rid in list(self.finished) if rid not in self.fetched and rid not in self.ignored_rids]
+        rids = [
+            rid
+            for rid in list(self.finished)
+            if rid not in self.fetched and rid not in self.ignored_rids and rid not in self.failed_rids
+        ]
         if include_unfinished_submit:
             for rid, meta in self.pending.items():
                 if (
@@ -529,6 +548,7 @@ class CDPNetworkTap:
                     and int(meta.get("status") or 0) > 0
                     and rid not in self.fetched
                     and rid not in self.ignored_rids
+                    and rid not in self.failed_rids
                     and rid not in rids
                 ):
                     rids.append(rid)
@@ -567,16 +587,20 @@ class CDPNetworkTap:
     def pick_best_response(self, route: str) -> Optional[Dict[str, Any]]:
         """
         Select the most authoritative captured response for a route:
-        prefers latest parsed JSON receipt, 200 binary/Protobuf response, or explicit 4xx error.
+        prefers latest parsed JSON receipt, finished 200 binary/Protobuf response, or explicit 4xx error.
         """
-        recs = self.records.get(route) or []
+        recs = [
+            rec
+            for rec in (self.records.get(route) or [])
+            if rec.get("request_id") not in self.failed_rids
+        ]
         if not recs:
             return None
         for rec in reversed(recs):
             http_st = rec.get("http_status")
             if (
                 rec.get("parse_ok")
-                or (rec.get("is_binary") and http_st == 200)
+                or (rec.get("is_binary") and http_st == 200 and rec.get("finished", True))
                 or (isinstance(http_st, int) and 400 <= http_st < 500)
             ):
                 return rec

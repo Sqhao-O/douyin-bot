@@ -82,7 +82,7 @@ IM_SEND_RE: Pattern[str] = re.compile(
     re.IGNORECASE,
 )
 IM_IMAGE_UPLOAD_RE: Pattern[str] = re.compile(
-    r"(?:upload|imagex|tos-cn|media/upload|im/image|/v\d+/message/send|send_message)",
+    r"(?:upload|imagex|tos-cn|media/upload|im/image)",
     re.IGNORECASE,
 )
 

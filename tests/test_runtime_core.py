@@ -575,6 +575,94 @@ class TestPhase1CDPNetworkTap(unittest.TestCase):
         self.assertEqual(evicted_rec["raw_body_len"], 64)
         self.assertIsNotNone(evicted_rec["body_fetch_error"])
 
+    def test_loading_failed_isolates_failed_rids_removes_pending_and_resets_cleanly(self):
+        class FailTapCDP:
+            def __init__(self):
+                self.events = collections.deque(maxlen=2000)
+                self.body_calls = []
+
+            def drain_events(self):
+                batch = list(self.events)
+                self.events.clear()
+                return batch
+
+            def call(self, method, params=None, timeout=15.0):
+                if method == "Network.getResponseBody":
+                    self.body_calls.append((params or {}).get("requestId"))
+                    return {"body": "", "base64Encoded": False}
+                return {}
+
+        cdp = FailTapCDP()
+        tap = rt_network.CDPNetworkTap(
+            routes={
+                "im_send": r"/v1/message/send",
+                "im_upload": r"/im/image/upload",
+            },
+            submit_routes={"im_send", "im_upload"},
+            immediate_fetch=True,
+        )
+
+        # responseReceived(200) followed by loadingFailed MUST pop from pending and isolate in failed_rids
+        cdp.events.extend([
+            {
+                "method": "Network.requestWillBeSent",
+                "params": {"requestId": "r_drop_1", "type": "Fetch", "request": {"method": "POST", "url": "https://imapi.douyin.com/v1/message/send?a=1"}},
+            },
+            {
+                "method": "Network.responseReceived",
+                "params": {"requestId": "r_drop_1", "type": "Fetch", "response": {"status": 200, "url": "https://imapi.douyin.com/v1/message/send?a=1"}},
+            },
+            {
+                "method": "Network.loadingFailed",
+                "params": {"requestId": "r_drop_1", "errorText": "net::ERR_CONNECTION_RESET", "canceled": False},
+            },
+            # Second failed request on another route to test route-scoped reset_route
+            {
+                "method": "Network.requestWillBeSent",
+                "params": {"requestId": "r_drop_up", "type": "Fetch", "request": {"method": "POST", "url": "https://www.douyin.com/im/image/upload"}},
+            },
+            {
+                "method": "Network.responseReceived",
+                "params": {"requestId": "r_drop_up", "type": "Fetch", "response": {"status": 200, "url": "https://www.douyin.com/im/image/upload"}},
+            },
+            {
+                "method": "Network.loadingFailed",
+                "params": {"requestId": "r_drop_up", "errorText": "net::ERR_ABORTED", "canceled": True},
+            },
+        ])
+
+        self.assertEqual(tap.drain(cdp), 0)
+        self.assertIn("r_drop_1", tap.failed_rids)
+        self.assertIn("r_drop_up", tap.failed_rids)
+        self.assertNotIn("r_drop_1", tap.pending)
+        self.assertNotIn("r_drop_up", tap.pending)
+        self.assertNotIn("r_drop_1", tap.finished)
+        self.assertEqual(len(tap.get_failures("im_send")), 1)
+        self.assertEqual(tap.get_failures("im_send")[0]["error_text"], "net::ERR_CONNECTION_RESET")
+
+        # collect(include_unfinished_submit=True) MUST skip failed_rids and never fetch their body
+        self.assertEqual(tap.collect(cdp, include_unfinished_submit=True), 0)
+        self.assertEqual(cdp.body_calls, [])
+        self.assertEqual(tap.get_records("im_send"), [])
+        self.assertIsNone(tap.pick_best_response("im_send"))
+
+        # Late/out-of-order loadingFinished for a failed rid MUST be ignored
+        cdp.events.append({"method": "Network.loadingFinished", "params": {"requestId": "r_drop_1"}})
+        self.assertEqual(tap.drain(cdp), 0)
+        self.assertNotIn("r_drop_1", tap.finished)
+        self.assertEqual(cdp.body_calls, [])
+
+        # reset_route clears only that route's failed_rids; reset_all clears all
+        tap.reset_route("im_send")
+        self.assertNotIn("r_drop_1", tap.failed_rids)
+        self.assertIn("r_drop_up", tap.failed_rids)
+        self.assertEqual(tap.get_failures("im_send"), [])
+        self.assertEqual(len(tap.get_failures("im_upload")), 1)
+
+        tap.reset_all()
+        self.assertEqual(tap.failed_rids, set())
+        self.assertEqual(tap.get_failures("im_upload"), [])
+
 
 class TestPhase1SafetyAndStopPlayback(unittest.TestCase):
     def test_check_safety_is_readonly_and_detects_secsdk(self):

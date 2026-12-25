@@ -1467,6 +1467,144 @@ class TestAdaptersAndFixtures(unittest.TestCase):
         cap_res = arbitrate_chat_send("text", baseline, baseline, toast_text="请完成安全验证后继续")
         self.assertEqual(cap_res["exit_code"], EXIT_CAPTCHA_OR_AUTH)
 
+    def test_chat_send_arbiter_hardened_xhr_flags_upload_route_sending_and_expected_text(self) -> None:
+        baseline = {
+            "baseline_tail_msg_key": "7000000000000000501",
+            "baseline_self_count": 2,
+            "baseline_error_icon_count": 0,
+        }
+        new_self_optimistic = {
+            "baseline_tail_msg_key": "cid_local_1",
+            "baseline_self_count": 3,
+            "baseline_error_icon_count": 0,
+            "tail_msg": {
+                "client_id": "cid_local_1",
+                "is_from_me": True,
+                "is_sending": False,
+                "is_delivered": False,
+                "kind": "text",
+                "text": "测试消息内容",
+            },
+        }
+
+        # 1. Failed / unfinished / in_flight / http_ok=False XHR markers MUST NOT count as im_http_200
+        for bad_xhr in (
+            {"route": "im_send", "http_status": 200, "http_ok": True, "failed": True},
+            {"route": "im_send", "http_status": 200, "http_ok": True, "completed": False},
+            {"route": "im_send", "http_status": 200, "http_ok": True, "in_flight": True},
+            {"route": "im_send", "http_status": 200, "http_ok": True, "finished": False},
+            {"route": "im_send", "http_status": 200, "http_ok": False, "rejected": False},
+        ):
+            res = arbitrate_chat_send(
+                "text",
+                baseline,
+                new_self_optimistic,
+                composer_cleared=True,
+                send_xhrs=[bad_xhr],
+                expected_text="测试消息内容",
+            )
+            self.assertEqual(res["ledger_status"], "UNKNOWN_NEED_AUDIT", msg=bad_xhr)
+            self.assertEqual(res["exit_code"], EXIT_UNKNOWN_AUDIT, msg=bad_xhr)
+
+        # 2. Image mode: route="im_upload" 200 alone MUST NOT substitute for im_send confirmation
+        after_img = {
+            "baseline_tail_msg_key": "7000000000000000510",
+            "baseline_self_count": 3,
+            "baseline_error_icon_count": 0,
+            "tail_msg": {
+                "is_from_me": True,
+                "kind": "image",
+                "is_sending": False,
+                "server_id": "7000000000000000510",
+            },
+        }
+        upload_only = arbitrate_chat_send(
+            "image",
+            baseline,
+            after_img,
+            send_xhrs=[{"route": "im_upload", "http_status": 200, "http_ok": True, "completed": True}],
+        )
+        self.assertFalse(upload_only["verified"])
+        self.assertEqual(upload_only["ledger_status"], "UNKNOWN_NEED_AUDIT")
+        self.assertEqual(upload_only["exit_code"], EXIT_UNKNOWN_AUDIT)
+
+        upload_plus_send = arbitrate_chat_send(
+            "image",
+            baseline,
+            after_img,
+            send_xhrs=[
+                {"route": "im_upload", "http_status": 200, "http_ok": True, "completed": True},
+                {"route": "im_send", "http_status": 200, "http_ok": True, "completed": True},
+            ],
+        )
+        self.assertTrue(upload_plus_send["verified"])
+        self.assertEqual(upload_plus_send["ledger_status"], "CONFIRMED")
+        self.assertEqual(upload_plus_send["exit_code"], EXIT_OK)
+
+        # 3. Text mode: tail.is_sending=True MUST NOT confirm even with completed 200 XHR
+        sending_after = {
+            "baseline_tail_msg_key": "cid_sending_1",
+            "baseline_self_count": 3,
+            "baseline_error_icon_count": 0,
+            "tail_msg": {
+                "client_id": "cid_sending_1",
+                "is_from_me": True,
+                "is_sending": True,
+                "kind": "text",
+                "text": "测试消息内容",
+            },
+        }
+        sending_res = arbitrate_chat_send(
+            "text",
+            baseline,
+            sending_after,
+            composer_cleared=True,
+            send_xhrs=[{"route": "im_send", "http_status": 200, "http_ok": True, "completed": True}],
+            expected_text="测试消息内容",
+        )
+        self.assertEqual(sending_res["ledger_status"], "UNKNOWN_NEED_AUDIT")
+        self.assertEqual(sending_res["exit_code"], EXIT_UNKNOWN_AUDIT)
+
+        # 4. Text mode: no new own bubble (after == baseline) MUST NOT confirm even with 200 XHR
+        no_bubble_res = arbitrate_chat_send(
+            "text",
+            baseline,
+            baseline,
+            composer_cleared=True,
+            send_xhrs=[{"route": "im_send", "http_status": 200, "http_ok": True, "completed": True}],
+            expected_text="测试消息内容",
+        )
+        self.assertEqual(no_bubble_res["ledger_status"], "UNKNOWN_NEED_AUDIT")
+        self.assertEqual(no_bubble_res["exit_code"], EXIT_UNKNOWN_AUDIT)
+
+        # 5. Text mode: expected_text mismatch MUST NOT confirm; @mention prefix & whitespace match cleanly
+        mismatch_res = arbitrate_chat_send(
+            "text",
+            baseline,
+            new_self_optimistic,
+            composer_cleared=True,
+            send_xhrs=[{"route": "im_send", "http_status": 200, "http_ok": True, "completed": True}],
+            expected_text="完全不同的另一句话",
+        )
+        self.assertEqual(mismatch_res["ledger_status"], "UNKNOWN_NEED_AUDIT")
+        self.assertEqual(mismatch_res["exit_code"], EXIT_UNKNOWN_AUDIT)
+        self.assertIn("text_match=False", mismatch_res["detail"])
+
+        mention_after = {
+            **new_self_optimistic,
+            "tail_msg": {**new_self_optimistic["tail_msg"], "text": "@示例群主 测试消息内容"},
+        }
+        mention_ok = arbitrate_chat_send(
+            "text",
+            baseline,
+            mention_after,
+            composer_cleared=True,
+            send_xhrs=[{"route": "im_send", "http_status": 200, "http_ok": True, "completed": True}],
+            expected_text="  测试消息内容 ",
+        )
+        self.assertTrue(mention_ok["verified"])
+        self.assertEqual(mention_ok["exit_code"], EXIT_OK)
+
     def test_all_committed_fixtures_pass_pii_gate_and_have_valid_format(self) -> None:
         fixture_files = sorted(p for p in FIXTURES_DIR.iterdir() if p.is_file())
         self.assertGreaterEqual(len(fixture_files), 6)

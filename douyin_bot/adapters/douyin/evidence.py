@@ -360,6 +360,39 @@ def arbitrate_comment_like_state(
     }
 
 
+def _norm_chat_text(text: Any) -> str:
+    if text is None:
+        return ""
+    cleaned = re.sub(r"[\u200b\u200c\u200d\ufeff]", "", str(text))
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def _is_completed_xhr(x: Any) -> bool:
+    if not isinstance(x, dict):
+        return False
+    if x.get("failed") is True or x.get("in_flight") is True:
+        return False
+    if x.get("completed") is False or x.get("finished") is False:
+        return False
+    return True
+
+
+def _is_xhr_http_200_ok(x: Any) -> bool:
+    if not _is_completed_xhr(x):
+        return False
+    if x.get("rejected"):
+        return False
+    if x.get("http_ok") is False:
+        return False
+    return bool(x.get("http_ok")) or (x.get("http_status") == 200)
+
+
+def _is_send_route_xhr(x: Dict[str, Any]) -> bool:
+    route = str(x.get("route") or "").strip().lower()
+    # Treat omitted route as send route for backward compatibility; never let im_upload alone substitute for im_send.
+    return route != "im_upload"
+
+
 def arbitrate_chat_send(
     modality: str,
     baseline: Optional[Dict[str, Any]],
@@ -369,14 +402,18 @@ def arbitrate_chat_send(
     send_xhrs: Optional[Sequence[Dict[str, Any]]] = None,
     toast_text: str = "",
     image_phase_confirmed: Optional[bool] = None,
+    expected_text: str = "",
 ) -> Dict[str, Any]:
     """
     Three-modality anti-optimistic-false-positive chat send verifier (v2.1 Section 4.3).
 
     Modalities:
-      - "text": requires composer_cleared == True + (IM HTTP 200 OR new delivered self bubble)
-                + NO new red failure exclamation icon + NO reject/block/rate-limit Toast.
-      - "image": ignores composer_cleared; requires upload/send HTTP 200 + new delivered self
+      - "text": requires composer_cleared == True + new non-sending self bubble (matching
+                `expected_text` when provided) + (completed non-failed IM send HTTP 200 OR
+                delivered self bubble via Fiber/DOM) + NO new red failure exclamation icon +
+                NO reject/block/rate-limit Toast.
+      - "image": ignores composer_cleared; requires completed non-failed IM send HTTP 200
+                 (explicit `im_upload`-only 200 is NOT sufficient) + new non-sending self
                  image bubble + NO failure icon + NO reject Toast.
       - "image_text": if image_phase_confirmed is True and text phase is unverified ->
                       ledger_status="UNKNOWN_NEED_AUDIT", detail="image_confirmed_text_unverified",
@@ -390,7 +427,7 @@ def arbitrate_chat_send(
     """
     base = baseline or {}
     cur = after or {}
-    xhrs = list(send_xhrs or ())
+    xhrs = [x for x in (send_xhrs or ()) if isinstance(x, dict)]
     toast_cls = classify_toast(toast_text, domain="chat")
 
     # 1. Hard pause for captcha/auth Toast
@@ -416,7 +453,7 @@ def arbitrate_chat_send(
         fiber_check_code is not None
         and str(fiber_check_code).strip() not in ("", "0")
     )
-    xhr_rejected = any(bool(x.get("rejected")) for x in xhrs)
+    xhr_rejected = any(bool(x.get("rejected")) and not bool(x.get("failed")) for x in xhrs)
 
     if new_error_icon or toast_cls.get("is_definite_failure") or fiber_rejected or xhr_rejected:
         reasons: List[str] = []
@@ -458,19 +495,21 @@ def arbitrate_chat_send(
     new_tail = bool(after_key and after_key != base_key)
     self_grew = after_self > base_self
     tail_is_self = bool(tail.get("is_from_me") is True)
-    tail_not_sending = not bool(tail.get("is_sending"))
+    tail_is_sending = bool(tail.get("is_sending"))
+    tail_not_sending = not tail_is_sending
     tail_delivered = bool(tail.get("is_delivered") or tail.get("flight_status") == 4 or tail.get("server_id"))
 
     new_self_bubble_ok = bool((new_tail or self_grew) and tail_is_self and tail_not_sending)
     new_self_bubble_delivered = bool(new_self_bubble_ok and tail_delivered)
-    im_http_200 = any(
-        bool(x.get("http_ok")) or (x.get("http_status") == 200 and not x.get("rejected"))
+    im_send_http_200 = any(_is_xhr_http_200_ok(x) and _is_send_route_xhr(x) for x in xhrs)
+    im_upload_http_200 = any(
+        _is_xhr_http_200_ok(x) and str(x.get("route") or "").strip().lower() == "im_upload"
         for x in xhrs
     )
 
     if modality == "image":
         tail_is_image = tail.get("kind") == "image" or tail.get("msg_type") in (27, 111)
-        if im_http_200 and new_self_bubble_ok and tail_is_image:
+        if im_send_http_200 and new_self_bubble_ok and tail_is_image:
             return {
                 "ok": True,
                 "verified": True,
@@ -486,13 +525,37 @@ def arbitrate_chat_send(
             "ledger_status": "UNKNOWN_NEED_AUDIT",
             "exit_code": EXIT_UNKNOWN_AUDIT,
             "reason": "image_delivery_unverified",
-            "detail": f"im_http_200={im_http_200},new_self_bubble={new_self_bubble_ok},tail_is_image={tail_is_image}",
+            "detail": (
+                f"im_http_200={im_send_http_200},im_upload_200={im_upload_http_200},"
+                f"new_self_bubble={new_self_bubble_ok},tail_is_image={tail_is_image},tail_is_sending={tail_is_sending}"
+            ),
             "toast": toast_cls,
         }
 
     # Text phase (used for both "text" and text stage of "image_text")
+    norm_expected = _norm_chat_text(expected_text)
+    tail_text_raw = tail.get("text")
+    if not tail_text_raw and isinstance(tail.get("parsed_content"), dict):
+        tail_text_raw = tail["parsed_content"].get("text")
+    norm_tail_text = _norm_chat_text(tail_text_raw)
+    if not norm_expected:
+        text_match_ok = True
+    elif not norm_tail_text:
+        text_match_ok = False
+    else:
+        text_match_ok = bool(
+            norm_expected == norm_tail_text
+            or norm_expected in norm_tail_text
+            or (len(norm_tail_text) >= 400 and norm_expected.startswith(norm_tail_text))
+        )
+
     cleared_ok = composer_cleared is True
-    delivery_ok = bool(im_http_200 or new_self_bubble_delivered)
+    delivery_ok = bool(
+        (not tail_is_sending)
+        and new_self_bubble_ok
+        and text_match_ok
+        and (im_send_http_200 or new_self_bubble_delivered)
+    )
     if cleared_ok and delivery_ok:
         if modality == "image_text" and image_phase_confirmed is False:
             return {
@@ -531,7 +594,11 @@ def arbitrate_chat_send(
         "ledger_status": "UNKNOWN_NEED_AUDIT",
         "exit_code": EXIT_UNKNOWN_AUDIT,
         "reason": "chat_send_unverified",
-        "detail": f"composer_cleared={composer_cleared},im_http_200={im_http_200},new_self_delivered={new_self_bubble_delivered}",
+        "detail": (
+            f"composer_cleared={composer_cleared},im_http_200={im_send_http_200},"
+            f"new_self_bubble={new_self_bubble_ok},new_self_delivered={new_self_bubble_delivered},"
+            f"tail_is_sending={tail_is_sending},text_match={text_match_ok}"
+        ),
         "toast": toast_cls,
     }
 
