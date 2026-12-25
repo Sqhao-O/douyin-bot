@@ -560,6 +560,9 @@ def cmd_chat_recall(args: argparse.Namespace) -> None:
         args.chat,
         target_query=getattr(args, "target", "last_me"),
         send=bool(getattr(args, "send", False)),
+        task_id=(getattr(args, "task_id", None) or "").strip() or None,
+        audit_retry=bool(getattr(args, "audit_retry", False)),
+        max_attempts=int(getattr(args, "max_attempts", 2) or 2),
         db_path=STATE_DB,
         send_env_file=SEND_ENV_FILE,
         connect_chat_fn=connect_chat_hydrated,
@@ -909,9 +912,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_creact.add_argument("--send", action="store_true", default=False, help="真实执行点击（仍受 send.env 与白名单门禁保护）")
     p_creact.set_defaults(fn=cmd_chat_react)
 
-    p_crecall = sub.add_parser("chat-recall", help="撤回自己在私聊/群聊中发出的消息（仅允许撤回本人消息，默认 dry-run，--send 执行）")
+    p_crecall = sub.add_parser("chat-recall", help="撤回自己在私聊/群聊中发出的消息（仅允许撤回本人消息，支持 --task-id 5 态幂等，默认 dry-run，--send 执行）")
     p_crecall.add_argument("chat", help="会话名称")
     p_crecall.add_argument("--target", default="last_me", help="目标消息（msg_id / 片段 / last_me，默认 last_me）")
+    p_crecall.add_argument("--task-id", default="", help="可选 5 态账本幂等键（显式传入启严格跨重试去重；省略自动生成 auto_<uuid> 单次审计键）")
+    p_crecall.add_argument("--audit-retry", action="store_true", default=False, help="对 SENDING/UNKNOWN_NEED_AUDIT 执行只读审计后释放重试（需显式 msg_id 或账本 cid）")
+    p_crecall.add_argument("--max-attempts", type=int, default=2, help="账本最大尝试次数（默认 2）")
     p_crecall.add_argument("--send", action="store_true", default=False, help="真实执行撤回（仍受 send.env 与白名单门禁保护）")
     p_crecall.set_defaults(fn=cmd_chat_recall)
 
