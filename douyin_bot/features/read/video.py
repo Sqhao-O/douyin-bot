@@ -532,6 +532,8 @@ def _read_video_on_page(
         "parked": not keep_page,
         "meta": video_meta,
     }
+    from .aweme import _attach_author_user_ctx
+    _attach_author_user_ctx(result, detail_obj=detail_obj)
     exit_code = 3 if post_safety["captcha_detected"] else (0 if read_complete else 4)
     if not read_complete and not budget.timed_out and not post_safety["captcha_detected"] and not drifted:
         result.update(

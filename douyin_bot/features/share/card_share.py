@@ -18,7 +18,7 @@ from douyin_bot.features import chat as chat_feat
 from douyin_bot.features.comment import helpers as comment_helpers
 from douyin_bot.features.comment import publish as comment_publish
 from douyin_bot.runtime import cdp as cdp_rt
-from douyin_bot.runtime import config, db, diag, interact, ledger, safety
+from douyin_bot.runtime import config, db, diag, interact, ledger, safety, user_index
 from douyin_bot.runtime.io_contract import (
     EXIT_BLOCKED_GATE,
     EXIT_CAPTCHA_OR_AUTH,
@@ -110,6 +110,7 @@ def send_share_note_via_chat_tab(
     task_id: str,
     db_path: Path = STATE_DB,
     send_env_file: Path = SEND_ENV_FILE,
+    ledger_recipient: str = "",
 ) -> Dict[str, Any]:
     """
     Option A follow-up: delegate cross-Tab `--note` delivery directly to
@@ -118,7 +119,8 @@ def send_share_note_via_chat_tab(
     """
     clean_chat = normalize_recipient_name(chat_name)
     clean_note = str(note_text or "").strip()
-    note_lkey = resolve_share_ledger_key(aweme_id, clean_chat)
+    clean_ledger_recipient = normalize_recipient_name(ledger_recipient) if ledger_recipient else clean_chat
+    note_lkey = resolve_share_ledger_key(aweme_id, clean_ledger_recipient)
     if not clean_note or not clean_chat:
         return {"ok": False, "sent": False, "note_applied": False, "note_via": "chat_followup", "note_reason": "empty_note_or_chat"}
 
@@ -263,6 +265,27 @@ def run_share(
     to_norm = normalize_recipient_name((getattr(args, "to", None) or "").strip())
     if not to_norm:
         return {"ok": False, "action": "share", "error": "missing_--to_recipient", "sent": False}, EXIT_INVALID_ARG
+
+    route_info = user_index.resolve_chat_target(to_norm, db_path=db_path)
+    if route_info.get("ambiguous"):
+        return {
+            "ok": False,
+            "action": "share",
+            "to": to_norm,
+            "error": "ambiguous_recipient",
+            "ambiguous": True,
+            "candidates": route_info.get("candidates") or [],
+            "sent": False,
+        }, EXIT_FAILED_DEFINITE
+    if route_info.get("matched_via") == "user_key_not_found":
+        return {
+            "ok": False,
+            "action": "share",
+            "to": to_norm,
+            "error": f"user_key_not_found:{to_norm}",
+            "sent": False,
+        }, EXIT_INVALID_ARG
+    search_to = normalize_recipient_name(str(route_info.get("canonical_name") or to_norm)) or to_norm
 
     note_text = getattr(args, "note", None) or ""
     note_ok, note_err = validate_share_note(note_text, send_env_file=send_env_file)
@@ -470,19 +493,25 @@ def run_share(
 
         popover_snap = pop_open.get("snapshot") or {}
         found_via = "initial_list"
-        match_res = select_share_recipient_candidate(popover_snap.get("rows") or [], to_norm)
+        expected_uid = str(route_info.get("uid") or "").strip()
+        match_res = select_share_recipient_candidate(
+            popover_snap.get("rows") or [], search_to, expected_uid=expected_uid
+        )
         if not match_res.get("found") and not (match_res.get("ambiguous") and match_res.get("match_type") is not None):
             found_via = "search"
-            search_res = search_recipient_in_popover(c, net, to_norm, timeout=2.5)
+            search_kwargs: Dict[str, Any] = {"timeout": 2.5}
+            if expected_uid:
+                search_kwargs["expected_uid"] = expected_uid
+            search_res = search_recipient_in_popover(c, net, search_to, **search_kwargs)
             if not search_res.get("ok"):
-                d = diag.capture_failure_diag(c, "share_search_failed", hint={"aweme_id": aweme_id, "to": to_norm, "err": search_res.get("error", "")})
+                d = diag.capture_failure_diag(c, "share_search_failed", hint={"aweme_id": aweme_id, "to": search_to, "err": search_res.get("error", "")})
                 return {"ok": False, "error": search_res.get("error") or "share_search_failed", "skip_diag": True, "payload": {"page_type": page_type, "popover_clipping": pop_open.get("clipping"), "search": search_res, **d}}
             popover_snap = search_res.get("snapshot") or popover_snap
             match_res = search_res.get("match") or match_res
 
         if not match_res.get("found"):
             err_name = "ambiguous_recipient" if match_res.get("ambiguous") else "recipient_not_found"
-            d = diag.capture_failure_diag(c, err_name, hint={"aweme_id": aweme_id, "to": to_norm, "candidates": match_res.get("candidates", [])[:4]})
+            d = diag.capture_failure_diag(c, err_name, hint={"aweme_id": aweme_id, "to": search_to, "candidates": match_res.get("candidates", [])[:4]})
             return {
                 "ok": False, "error": err_name, "skip_diag": True,
                 "payload": {"reason": match_res.get("reason"), "candidates": match_res.get("candidates", []), "found_via": found_via, "page_type": page_type, "popover_clipping": pop_open.get("clipping"), **d},
@@ -733,6 +762,10 @@ def run_share(
         payload["action"] = "share"
         payload["aweme_id"] = st["aweme_id"] or expected_id
         payload["to"] = to_norm
+        if route_info.get("resolved") and (route_info.get("renamed") or user_index.is_explicit_user_key(to_norm)):
+            payload["resolved_to"] = search_to
+            if route_info.get("user_key"):
+                payload["user_key"] = route_info["user_key"]
         payload["task_id"] = task_id
         payload["fsm_state_initial"] = fsm_initial
         if ctx.cdp is not None:
@@ -768,6 +801,35 @@ def run_share(
             if outcome.get("pause_for_human"):
                 payload["ok"] = False
                 code = EXIT_CAPTCHA_OR_AUTH
+            if outcome.get("ledger_status") == ledger.STATUS_CONFIRMED:
+                try:
+                    mr = st.get("matched_row") if isinstance(st.get("matched_row"), dict) else {}
+                    s_uid = str(mr.get("uid") or mr.get("data_userid") or route_info.get("uid") or "").strip()
+                    s_sec = str(mr.get("sec_uid") or route_info.get("sec_uid") or "").strip()
+                    s_cid = str(mr.get("conversation_id") or route_info.get("conversation_id") or "").strip()
+                    s_csid = str(route_info.get("conv_short_id") or "").strip()
+                    s_grp = bool(mr.get("is_group") if mr.get("is_group") is not None else route_info.get("is_group", False))
+                    s_nick = str(mr.get("name") or "").strip()
+                    wl_final = ctx.extra.get("whitelist") if isinstance(ctx.extra.get("whitelist"), dict) else whitelist_info
+                    is_explicit_wl = bool(wl_final.get("allowed") and not wl_final.get("wildcard"))
+                    prof = user_index.record_interaction(
+                        act="share",
+                        target=str(st["aweme_id"] or expected_id)[:64],
+                        dedupe_within_recent=True,
+                        uid=s_uid,
+                        sec_uid=s_sec,
+                        conv_id=s_cid,
+                        conv_short_id=s_csid,
+                        nickname=s_nick,
+                        is_group=s_grp,
+                        relation=("group" if s_grp else ("whitelist" if is_explicit_wl else "known")),
+                        user_key=str(route_info.get("user_key") or ""),
+                        db_path=ctx.db_path,
+                    )
+                    if prof is not None:
+                        payload["user_key"] = prof["user_key"]
+                except Exception:
+                    pass
 
         return payload, code
 
@@ -817,14 +879,18 @@ def run_share(
         note_reason: Optional[str] = modal_info.get("note_reason") if note_applied else ("no_note_provided" if not note_text else None)
         if note_text and not note_applied:
             if result.get("ledger_status") == ledger.STATUS_CONFIRMED and exit_code == EXIT_OK:
-                note_followup = send_share_note_via_chat_tab(
-                    chat_name=to_norm,
-                    note_text=note_text,
-                    aweme_id=str(result.get("aweme_id") or st["aweme_id"]),
-                    task_id=task_id,
-                    db_path=db_path,
-                    send_env_file=send_env_file,
-                )
+                note_chat_target = f"@{route_info['user_key']}" if route_info.get("user_key") else search_to
+                note_kwargs: Dict[str, Any] = {
+                    "chat_name": note_chat_target,
+                    "note_text": note_text,
+                    "aweme_id": str(result.get("aweme_id") or st["aweme_id"]),
+                    "task_id": task_id,
+                    "db_path": db_path,
+                    "send_env_file": send_env_file,
+                }
+                if note_chat_target != to_norm:
+                    note_kwargs["ledger_recipient"] = to_norm
+                note_followup = send_share_note_via_chat_tab(**note_kwargs)
                 result["note_followup"] = note_followup
                 note_applied = bool(note_followup.get("note_applied"))
                 note_via = note_followup.get("note_via") or "chat_followup"

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import base64
 import datetime as _dt
+import inspect
 import random
 import re
 import time
@@ -22,7 +23,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 from douyin_bot.adapters.douyin import endpoints, errors, evidence
 from douyin_bot.runtime import cdp as cdp_rt
-from douyin_bot.runtime import config, db, diag, guards, interact, ledger, safety
+from douyin_bot.runtime import config, db, diag, guards, interact, ledger, safety, user_index
 from douyin_bot.runtime.io_contract import (
     EXIT_BLOCKED_GATE,
     EXIT_CAPTCHA_OR_AUTH,
@@ -73,6 +74,78 @@ def _record_send_log(chat: str, db_path: Optional[Union[Path, str]] = None) -> N
         guards.record_send_log(chat, db_path=db_path)
     except Exception:
         pass
+
+
+def _call_ensure_open(
+    ensure_open_fn: Callable[..., Dict[str, Any]],
+    cdp: Any,
+    chat_name: str,
+    conversation_id: str = "",
+) -> Dict[str, Any]:
+    """Call ensure_open_fn passing conversation_id only when non-empty and accepted by signature."""
+    cid = str(conversation_id or "").strip()
+    if cid:
+        try:
+            sig = inspect.signature(ensure_open_fn)
+            if "conversation_id" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            ):
+                return ensure_open_fn(cdp, chat_name, conversation_id=cid)
+        except (TypeError, ValueError):
+            pass
+    return ensure_open_fn(cdp, chat_name)
+
+
+def _resolve_chat_route(
+    raw_chat: str,
+    db_path: Optional[Union[Path, str]] = None,
+) -> Tuple[str, str, Dict[str, Any], Optional[Tuple[Dict[str, Any], int]]]:
+    """Resolve raw chat input (current name, previous nickname, or @<user_key>) via user_index."""
+    route = user_index.resolve_chat_target(raw_chat, db_path=db_path)
+    if route.get("ambiguous"):
+        return raw_chat, "", route, (
+            {
+                "ok": False,
+                "tab_role": "chat",
+                "chat": raw_chat,
+                "error": f"chat_ambiguous_name:{raw_chat}",
+                "ambiguous": True,
+                "candidates": route.get("candidates") or [],
+            },
+            EXIT_FAILED_DEFINITE,
+        )
+    if route.get("matched_via") == "user_key_not_found":
+        return raw_chat, "", route, (
+            {
+                "ok": False,
+                "tab_role": "chat",
+                "chat": raw_chat,
+                "error": f"user_key_not_found:{raw_chat}",
+            },
+            EXIT_INVALID_ARG,
+        )
+    eff_chat = str(route.get("canonical_name") or raw_chat).strip() or raw_chat
+    conv_id = str(route.get("conversation_id") or "").strip()
+    return eff_chat, conv_id, route, None
+
+
+def _is_chat_whitelisted_for_index(
+    name: str,
+    *,
+    existing_prof: Optional[Dict[str, Any]] = None,
+    is_group: bool = False,
+    is_stranger: bool = False,
+    db_path: Optional[Union[Path, str]] = None,
+) -> bool:
+    allowed = guards.list_allowed_chats(db_path=db_path)
+    return user_index.can_claim_whitelist_by_name(
+        name,
+        existing_prof=existing_prof,
+        is_group=is_group,
+        is_stranger=is_stranger,
+        allowed_names=allowed,
+        db_path=db_path,
+    )
 
 
 def _normalize_gate_block_payload(
@@ -237,6 +310,12 @@ def send_chat_message(
         if not img_check.get("ok"):
             return {"ok": False, "tab_role": "chat", "error": img_check.get("error") or "invalid_image", "image": img_check}, EXIT_INVALID_ARG
 
+    eff_chat, target_conv_id, route_info, route_err = _resolve_chat_route(chat, db_path=db_path)
+    if route_err is not None:
+        err_payload, err_code = route_err
+        err_payload.setdefault("sent", False)
+        return err_payload, err_code
+
     eff_target_key = str(custom_target_key or target_key or chat).strip()
     has_text_payload = bool(clean_text or clean_quote or clean_mentions)
     modality = "image_text" if (clean_image and has_text_payload) else ("image" if clean_image else "text")
@@ -292,13 +371,13 @@ def send_chat_message(
         def _inconclusive(detail: str, *, error: str = "audit_inconclusive", **extra: Any) -> Dict[str, Any]:
             return {"confirmed": False, "absent": False, "error": error, "detail": detail, "exit_code": EXIT_UNKNOWN_AUDIT, **extra}
 
-        opened = _ensure_open(ctx.cdp, chat)
+        opened = _call_ensure_open(_ensure_open, ctx.cdp, eff_chat, target_conv_id)
         ctx.extra["opened"] = opened
         if not isinstance(opened, dict) or not opened.get("ok"):
             open_err = str(opened.get("error") or "") if isinstance(opened, dict) else ""
             return _inconclusive("audit_chat_read_failed", error=open_err or "audit_chat_read_failed", chat_open=opened)
 
-        recent = collect_chat_messages(ctx.cdp, chat, limit=_AUDIT_MESSAGE_LIMIT)
+        recent = collect_chat_messages(ctx.cdp, eff_chat, limit=_AUDIT_MESSAGE_LIMIT)
         if not isinstance(recent, dict) or not recent.get("ok"):
             read_err = str(recent.get("error") or "collect_messages_failed") if isinstance(recent, dict) else "collect_messages_failed"
             return _inconclusive(read_err, error="audit_chat_read_failed", chat_read=recent)
@@ -377,10 +456,10 @@ def send_chat_message(
         return {"absent": True, "detail": "audit_confirmed_absent"}
 
     def _locate_and_prepare(ctx: WriteWorkflowContext) -> Dict[str, Any]:
-        opened = ctx.extra.get("opened") or _ensure_open(ctx.cdp, chat)
+        opened = ctx.extra.get("opened") or _call_ensure_open(_ensure_open, ctx.cdp, eff_chat, target_conv_id)
         ctx.extra["opened"] = opened
         if not opened.get("ok"):
-            d = {} if "diag_screenshot" in opened else diag.capture_failure_diag(ctx.cdp, "reply_open_chat_failed", hint={"chat": chat})
+            d = {} if "diag_screenshot" in opened else diag.capture_failure_diag(ctx.cdp, "reply_open_chat_failed", hint={"chat": eff_chat})
             return {
                 "ok": False, "error": opened.get("error") or "chat_open_failed", "exit_code": EXIT_FAILED_DEFINITE,
                 "skip_diag": True,
@@ -409,7 +488,7 @@ def send_chat_message(
         composer_preview = ""
         if has_text_payload:
             if clean_quote:
-                quote_info = quote_message_in_open_chat(ctx.cdp, chat, clean_quote)
+                quote_info = quote_message_in_open_chat(ctx.cdp, eff_chat, clean_quote)
                 if not quote_info.get("ok"):
                     d = {} if "diag_screenshot" in quote_info else diag.capture_failure_diag(ctx.cdp, "reply_quote_failed", hint={"chat": chat})
                     return {"ok": False, "error": quote_info.get("error"), "exit_code": EXIT_FAILED_DEFINITE, "skip_diag": True, "payload": {"quote": quote_info, "blocked_by": blocked_by, **d}}
@@ -510,7 +589,7 @@ def send_chat_message(
             }
 
         if clean_quote:
-            quote_info = quote_message_in_open_chat(ctx.cdp, chat, clean_quote)
+            quote_info = quote_message_in_open_chat(ctx.cdp, eff_chat, clean_quote)
             if not quote_info.get("ok"):
                 return _stage_b_abort(str(quote_info.get("error") or "quote_failed"), {"quote": quote_info})
 
@@ -692,6 +771,10 @@ def send_chat_message(
 
     def _format_result(ctx: WriteWorkflowContext, payload: Dict[str, Any], code: int) -> Tuple[Dict[str, Any], int]:
         payload["chat"] = chat
+        if route_info.get("resolved") and (route_info.get("renamed") or user_index.is_explicit_user_key(chat)):
+            payload["resolved_chat"] = eff_chat
+            if route_info.get("user_key"):
+                payload["user_key"] = route_info["user_key"]
         _normalize_gate_block_payload(ctx, payload, code)
         if code == EXIT_CAPTCHA_OR_AUTH and payload.get("ledger_status") == ledger.STATUS_CONFIRMED:
             payload["ok"] = False
@@ -699,6 +782,38 @@ def send_chat_message(
             payload["error"] = (ctx.verify_result or {}).get("error") or payload.get("reason") or "captcha_or_auth"
         elif code == EXIT_OK and payload.get("sent"):
             payload["error"] = None
+            try:
+                opened_ctx = ctx.extra.get("opened") if isinstance(ctx.extra.get("opened"), dict) else {}
+                auth_name = str(opened_ctx.get("active_conversation_name") or "").strip()
+                obs_cid = str(opened_ctx.get("conversation_id") or target_conv_id or "").strip()
+                obs_csid = str(opened_ctx.get("conv_short_id") or route_info.get("conv_short_id") or "").strip()
+                obs_uid = str(opened_ctx.get("to_user_id") or route_info.get("uid") or "").strip()
+                obs_sec = str(opened_ctx.get("to_sec_uid") or route_info.get("sec_uid") or "").strip()
+                obs_group = bool(
+                    opened_ctx.get("is_group")
+                    if opened_ctx.get("is_group") is not None
+                    else route_info.get("is_group", False)
+                )
+                wl_ctx = ctx.extra.get("whitelist") if isinstance(ctx.extra.get("whitelist"), dict) else {}
+                is_explicit_wl = bool(enforce_whitelist and not wl_ctx.get("wildcard"))
+                prof = user_index.record_interaction(
+                    act="chat",
+                    target=str(payload.get("cid") or obs_cid or obs_csid or obs_uid or obs_sec or "")[:64],
+                    dedupe_within_recent=False,
+                    uid=obs_uid,
+                    sec_uid=obs_sec,
+                    conv_id=obs_cid,
+                    conv_short_id=obs_csid,
+                    nickname=auth_name,
+                    is_group=obs_group,
+                    relation=("group" if obs_group else ("whitelist" if is_explicit_wl else "known")),
+                    user_key=str(route_info.get("user_key") or ""),
+                    db_path=ctx.db_path,
+                )
+                if prof is not None:
+                    payload["user_key"] = prof["user_key"]
+            except Exception:
+                pass
         if "sent_Override" in payload:
             payload.pop("sent_Override", None)
         return payload, code
@@ -760,6 +875,10 @@ def run_read_chat(
     _ensure_chat = ensure_chat_fn or cdp_rt.ensure_chat_tab
     _ensure_open = ensure_open_fn or ensure_conversation_open
 
+    eff_chat, target_conv_id, route_info, route_err = _resolve_chat_route(chat, db_path=db_path)
+    if route_err is not None:
+        return route_err
+
     cdp, chat_ensured = _connect_chat(bring_to_front=True)
     try:
         health = health_check_fn(cdp) if health_check_fn else _default_health_check(cdp, db_path=db_path)
@@ -769,25 +888,114 @@ def run_read_chat(
             cdp.call("Page.navigate", {"url": config.CHAT_URL})
             _ensure_chat(wait_hydrated=True, timeout=12.0)
 
-        opened = _ensure_open(cdp, chat)
+        opened = _call_ensure_open(_ensure_open, cdp, eff_chat, target_conv_id)
         if not opened.get("ok"):
-            d = {} if "diag_screenshot" in opened else diag.capture_failure_diag(cdp, "read_chat_open_failed", hint={"chat": chat})
+            d = {} if "diag_screenshot" in opened else diag.capture_failure_diag(cdp, "read_chat_open_failed", hint={"chat": eff_chat})
             return {
                 "ok": False, "tab_role": "chat", "error": opened.get("error"), "chat": chat,
                 **{k: opened[k] for k in ("diag_screenshot", "diag_bytes", "diag_hint") if k in opened}, **d,
             }, EXIT_FAILED_DEFINITE
 
+        open_auth_name = str(opened.get("active_conversation_name") or "").strip()
+        read_chat_label = open_auth_name or eff_chat
         if req_scroll > 0:
-            res = scroll_chat_history_up(cdp, steps=req_scroll, chat_name=chat, limit=effective_limit)
+            res = scroll_chat_history_up(cdp, steps=req_scroll, chat_name=read_chat_label, limit=effective_limit)
         else:
-            res = collect_chat_messages(cdp, chat, limit=effective_limit)
+            res = collect_chat_messages(cdp, read_chat_label, limit=effective_limit)
             res["scroll_up_steps"] = 0
             res["loaded_more"] = False
+
+        if res.get("ok"):
+            try:
+                is_grp = bool(
+                    res.get("is_group")
+                    if res.get("is_group") is not None
+                    else (opened.get("is_group") if opened.get("is_group") is not None else route_info.get("is_group", False))
+                )
+                is_stranger = bool(opened.get("is_stranger"))
+                obs_cid = str(opened.get("conversation_id") or target_conv_id or "").strip()
+                obs_csid = str(opened.get("conv_short_id") or route_info.get("conv_short_id") or "").strip()
+                obs_uid = str(opened.get("to_user_id") or route_info.get("uid") or "").strip()
+                obs_sec = str(opened.get("to_sec_uid") or route_info.get("sec_uid") or "").strip()
+
+                # In 1-on-1 DM, explicitly non-self messages also carry peer sender_id / sec_sender
+                if not is_grp:
+                    for m in (res.get("messages") or []):
+                        if isinstance(m, dict) and m.get("is_from_me") is False:
+                            if not obs_uid and m.get("sender_id"):
+                                obs_uid = str(m["sender_id"]).strip()
+                            if not obs_sec and m.get("sec_sender"):
+                                obs_sec = str(m["sec_sender"]).strip()
+                            if obs_uid and obs_sec:
+                                break
+
+                existing_conv = user_index.lookup_user(
+                    uid=obs_uid, sec_uid=obs_sec, conv_id=obs_cid, conv_short_id=obs_csid, db_path=db_path
+                )
+                is_wl = _is_chat_whitelisted_for_index(
+                    open_auth_name or eff_chat,
+                    existing_prof=existing_conv,
+                    is_group=is_grp,
+                    is_stranger=is_stranger,
+                    db_path=db_path,
+                )
+                conv_prof = None
+                if ((not is_grp and not is_stranger) or is_wl) and any((obs_uid, obs_sec, obs_cid, obs_csid)):
+                    conv_prof = user_index.upsert_user(
+                        uid=obs_uid,
+                        sec_uid=obs_sec,
+                        conv_id=obs_cid,
+                        conv_short_id=obs_csid,
+                        nickname=open_auth_name,
+                        is_group=is_grp,
+                        relation=("group" if is_grp else ("whitelist" if is_wl else "known")),
+                        db_path=db_path,
+                    )
+                elif existing_conv is not None:
+                    conv_prof = existing_conv
+
+                conv_ctx = user_index.format_user_ctx(conv_prof)
+                if conv_ctx is not None:
+                    res["user_ctx"] = conv_ctx
+
+                # Index / attach inline user_ctx on explicitly non-self senders (never index self or un-whitelisted group members!)
+                for m in (res.get("messages") or []):
+                    if not isinstance(m, dict) or m.get("is_from_me") is not False:
+                        continue
+                    msid = str(m.get("sender_id") or "").strip()
+                    msec = str(m.get("sec_sender") or "").strip()
+                    if not is_grp:
+                        if conv_ctx is not None:
+                            m["user_ctx"] = conv_ctx
+                        continue
+                    if not (msid or msec):
+                        continue
+                    if is_wl:
+                        msender = str(m.get("sender") or "").strip()
+                        m_prof = user_index.upsert_user(
+                            uid=msid,
+                            sec_uid=msec,
+                            nickname=msender,
+                            is_group=False,
+                            relation="known",
+                            db_path=db_path,
+                        )
+                    else:
+                        m_prof = user_index.lookup_user(uid=msid, sec_uid=msec, db_path=db_path)
+                    m_ctx = user_index.format_user_ctx(m_prof)
+                    if m_ctx is not None:
+                        m["user_ctx"] = m_ctx
+            except Exception:
+                pass
 
         res["ms"] = round((time.time() - t0) * 1000, 1)
         res["tab_role"] = "chat"
         res["chat_tab_created"] = bool((chat_ensured or {}).get("created", False))
         res["found_via"] = opened.get("found_via")
+        if route_info.get("resolved") and (route_info.get("renamed") or user_index.is_explicit_user_key(chat)):
+            res["resolved_chat"] = read_chat_label
+            if route_info.get("user_key"):
+                res["user_key"] = route_info["user_key"]
         return sanitize_surrogates(res), (EXIT_OK if res.get("ok") else EXIT_FAILED_DEFINITE)
     finally:
         cdp.close()
@@ -809,6 +1017,12 @@ def run_chat_react(
     ensure_open_fn: Optional[Callable[[Any, str], Dict[str, Any]]] = None,
 ) -> Tuple[Dict[str, Any], int]:
     """React with an emoji to a specific message in `/chat` via WriteWorkflowRunner + 5-state ledger."""
+    eff_chat, target_conv_id, route_info, route_err = _resolve_chat_route(chat, db_path=db_path)
+    if route_err is not None:
+        err_payload, err_code = route_err
+        err_payload.setdefault("reacted", False)
+        return err_payload, err_code
+
     is_dry_run = not bool(send)
     blocked_by: List[str] = []
     if is_dry_run:
@@ -843,24 +1057,24 @@ def run_chat_react(
         }
 
     def _locate(ctx: WriteWorkflowContext) -> Dict[str, Any]:
-        opened = ctx.extra.get("opened") or _ensure_open(ctx.cdp, chat)
+        opened = ctx.extra.get("opened") or _call_ensure_open(_ensure_open, ctx.cdp, eff_chat, target_conv_id)
         ctx.extra["opened"] = opened
         if not opened.get("ok"):
-            d = {} if "diag_screenshot" in opened else diag.capture_failure_diag(ctx.cdp, "chat_react_open_failed", hint={"chat": chat})
+            d = {} if "diag_screenshot" in opened else diag.capture_failure_diag(ctx.cdp, "chat_react_open_failed", hint={"chat": eff_chat})
             return {
                 "ok": False, "error": opened.get("error"), "exit_code": EXIT_FAILED_DEFINITE, "skip_diag": True,
                 "payload": {"blocked_by": blocked_by, **{k: opened[k] for k in ("diag_screenshot", "diag_bytes", "diag_hint") if k in opened}, **d},
             }
         if not ctx.dry_run:
             return {"ok": True}
-        res = react_to_message_in_open_chat(ctx.cdp, chat_name=chat, target_query=target_query, emoji_query=emoji_query, dry_run=True)
+        res = react_to_message_in_open_chat(ctx.cdp, chat_name=eff_chat, target_query=target_query, emoji_query=emoji_query, dry_run=True)
         if not res.get("ok") and "diag_screenshot" not in res:
-            res.update(diag.capture_failure_diag(ctx.cdp, "chat_react_failed", hint={"chat": chat, "error": res.get("error", "")}))
-        db.log_event("INFO" if res.get("ok") else "WARN", "chat_react_dryrun", f"chat={chat} target={target_query} emoji={emoji_query} ok={res.get('ok')}", db_path=ctx.db_path)
+            res.update(diag.capture_failure_diag(ctx.cdp, "chat_react_failed", hint={"chat": eff_chat, "error": res.get("error", "")}))
+        db.log_event("INFO" if res.get("ok") else "WARN", "chat_react_dryrun", f"chat={eff_chat} target={target_query} emoji={emoji_query} ok={res.get('ok')}", db_path=ctx.db_path)
         return {"ok": bool(res.get("ok")), "error": res.get("error"), "skip_diag": True, "payload": {**res, "blocked_by": blocked_by}}
 
     def _dispatch(ctx: WriteWorkflowContext) -> Dict[str, Any]:
-        res = react_to_message_in_open_chat(ctx.cdp, chat_name=chat, target_query=target_query, emoji_query=emoji_query, dry_run=False)
+        res = react_to_message_in_open_chat(ctx.cdp, chat_name=eff_chat, target_query=target_query, emoji_query=emoji_query, dry_run=False)
         if "dispatched" in res:
             dispatched = bool(res.get("dispatched"))
         else:
@@ -957,6 +1171,10 @@ def run_chat_react(
 
     def _format(ctx: WriteWorkflowContext, payload: Dict[str, Any], code: int) -> Tuple[Dict[str, Any], int]:
         payload["chat"] = chat
+        if route_info.get("resolved") and (route_info.get("renamed") or user_index.is_explicit_user_key(chat)):
+            payload["resolved_chat"] = eff_chat
+            if route_info.get("user_key"):
+                payload["user_key"] = route_info["user_key"]
         payload["chat_tab_created"] = bool(chat_ensured.get("created", False))
         _normalize_gate_block_payload(ctx, payload, code)
         if "reacted" not in payload and code != EXIT_OK:
@@ -1006,6 +1224,12 @@ def run_chat_recall(
     ensure_open_fn: Optional[Callable[[Any, str], Dict[str, Any]]] = None,
 ) -> Tuple[Dict[str, Any], int]:
     """Recall one of OUR OWN messages in `/chat` via WriteWorkflowRunner + 5-state ledger."""
+    eff_chat, target_conv_id, route_info, route_err = _resolve_chat_route(chat, db_path=db_path)
+    if route_err is not None:
+        err_payload, err_code = route_err
+        err_payload.setdefault("recalled", False)
+        return err_payload, err_code
+
     is_dry_run = not bool(send)
     blocked_by: List[str] = []
     if is_dry_run:
@@ -1039,7 +1263,7 @@ def run_chat_recall(
                 "exit_code": EXIT_UNKNOWN_AUDIT,
             }
 
-        opened = _ensure_open(ctx.cdp, chat)
+        opened = _call_ensure_open(_ensure_open, ctx.cdp, eff_chat, target_conv_id)
         ctx.extra["opened"] = opened
         if not opened.get("ok"):
             return {
@@ -1049,7 +1273,7 @@ def run_chat_recall(
             }
 
         audit_limit = 30
-        recent = collect_chat_messages(ctx.cdp, chat, limit=audit_limit)
+        recent = collect_chat_messages(ctx.cdp, eff_chat, limit=audit_limit)
         if not isinstance(recent, dict) or not recent.get("ok") or not isinstance(recent.get("messages"), list):
             return {
                 "error": (recent.get("error") if isinstance(recent, dict) else None) or "audit_collect_messages_failed",
@@ -1108,26 +1332,26 @@ def run_chat_recall(
         }
 
     def _locate(ctx: WriteWorkflowContext) -> Dict[str, Any]:
-        opened = ctx.extra.get("opened") or _ensure_open(ctx.cdp, chat)
+        opened = ctx.extra.get("opened") or _call_ensure_open(_ensure_open, ctx.cdp, eff_chat, target_conv_id)
         ctx.extra["opened"] = opened
         if not opened.get("ok"):
-            d = {} if "diag_screenshot" in opened else diag.capture_failure_diag(ctx.cdp, "chat_recall_open_failed", hint={"chat": chat})
+            d = {} if "diag_screenshot" in opened else diag.capture_failure_diag(ctx.cdp, "chat_recall_open_failed", hint={"chat": eff_chat})
             return {
                 "ok": False, "error": opened.get("error"), "exit_code": EXIT_FAILED_DEFINITE, "skip_diag": True,
                 "payload": {"blocked_by": blocked_by, **{k: opened[k] for k in ("diag_screenshot", "diag_bytes", "diag_hint") if k in opened}, **d},
             }
         if not ctx.dry_run:
             return {"ok": True}
-        res = recall_message_in_open_chat(ctx.cdp, chat_name=chat, target_query=target_query, dry_run=True)
+        res = recall_message_in_open_chat(ctx.cdp, chat_name=eff_chat, target_query=target_query, dry_run=True)
         ec = EXIT_OK if res.get("ok") else (EXIT_INVALID_ARG if res.get("error") == "cannot_recall_other_users_message" else EXIT_FAILED_DEFINITE)
         if ec == EXIT_FAILED_DEFINITE and "diag_screenshot" not in res:
-            res.update(diag.capture_failure_diag(ctx.cdp, "chat_recall_failed", hint={"chat": chat, "error": res.get("error", "")}))
-        db.log_event("INFO" if res.get("ok") else "WARN", "chat_recall_dryrun", f"chat={chat} target={target_query} ok={res.get('ok')} err={res.get('error', '')}", db_path=ctx.db_path)
+            res.update(diag.capture_failure_diag(ctx.cdp, "chat_recall_failed", hint={"chat": eff_chat, "error": res.get("error", "")}))
+        db.log_event("INFO" if res.get("ok") else "WARN", "chat_recall_dryrun", f"chat={eff_chat} target={target_query} ok={res.get('ok')} err={res.get('error', '')}", db_path=ctx.db_path)
         return {"ok": bool(res.get("ok")), "error": res.get("error"), "exit_code": ec, "skip_diag": True, "payload": {**res, "blocked_by": blocked_by}}
 
     def _dispatch(ctx: WriteWorkflowContext) -> Dict[str, Any]:
         effective_target = str(ctx.extra.get("resolved_target_query") or target_query)
-        res = recall_message_in_open_chat(ctx.cdp, chat_name=chat, target_query=effective_target, dry_run=False)
+        res = recall_message_in_open_chat(ctx.cdp, chat_name=eff_chat, target_query=effective_target, dry_run=False)
         is_other = res.get("error") == "cannot_recall_other_users_message"
         if "dispatched" in res:
             dispatched = bool(res.get("dispatched")) and not is_other
@@ -1225,6 +1449,10 @@ def run_chat_recall(
 
     def _format(ctx: WriteWorkflowContext, payload: Dict[str, Any], code: int) -> Tuple[Dict[str, Any], int]:
         payload["chat"] = chat
+        if route_info.get("resolved") and (route_info.get("renamed") or user_index.is_explicit_user_key(chat)):
+            payload["resolved_chat"] = eff_chat
+            if route_info.get("user_key"):
+                payload["user_key"] = route_info["user_key"]
         payload["chat_tab_created"] = bool(chat_ensured.get("created", False))
         _normalize_gate_block_payload(ctx, payload, code)
         if "recalled" not in payload and code != EXIT_OK:

@@ -53,6 +53,7 @@ UNTRUSTED_UGC_KEYS = frozenset(
         "word",
         "author",
         "nickname",
+        "prev_nicknames",
         "sender",
         "sender_dom",
         "sender_fiber",

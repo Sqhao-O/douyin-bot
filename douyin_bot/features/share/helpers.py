@@ -207,7 +207,12 @@ def _dedupe_recipient_matches(matches: List[Dict[str, Any]]) -> List[Dict[str, A
     return out
 
 
-def select_share_recipient_candidate(rows: List[Dict[str, Any]], query: str) -> Dict[str, Any]:
+def select_share_recipient_candidate(
+    rows: List[Dict[str, Any]],
+    query: str,
+    *,
+    expected_uid: str = "",
+) -> Dict[str, Any]:
     norm_q = normalize_recipient_name(query)
     if not norm_q:
         return {"found": False, "ambiguous": False, "match_type": None, "matched": None, "reason": "empty_recipient_query", "candidates": []}
@@ -219,6 +224,7 @@ def select_share_recipient_candidate(rows: List[Dict[str, Any]], query: str) -> 
     if not valid_rows:
         return {"found": False, "ambiguous": False, "match_type": None, "matched": None, "reason": "no_recipient_rows_rendered", "candidates": []}
 
+    exp_uid = str(expected_uid or "").strip()
     ql = norm_q.lower()
     tiers = (
         ("exact", "matched_exact", "ambiguous_exact_recipient", [r for r in valid_rows if r["name_normalized"] == norm_q]),
@@ -227,6 +233,13 @@ def select_share_recipient_candidate(rows: List[Dict[str, Any]], query: str) -> 
     )
     for mtype, ok_reason, amb_prefix, raw_hits in tiers:
         hits = _dedupe_recipient_matches(raw_hits)
+        if exp_uid and len(hits) > 1:
+            uid_hits = [
+                r for r in hits
+                if str(r.get("uid") or r.get("data_userid") or "").strip() == exp_uid
+            ]
+            if len(uid_hits) == 1:
+                hits = uid_hits
         if len(hits) == 1:
             return {"found": True, "ambiguous": False, "match_type": mtype, "matched": hits[0], "reason": ok_reason, "candidates": [r["name_normalized"] for r in hits]}
         if len(hits) > 1:

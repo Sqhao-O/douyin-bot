@@ -788,7 +788,9 @@ class CommentNetworkCapture:
             if not isinstance(ad, dict) or (aweme_id and str(ad.get("aweme_id") or "") != str(aweme_id)):
                 continue
             st = ad.get("status") if isinstance(ad.get("status"), dict) else {}
-            return {
+            au = ad.get("author") if isinstance(ad.get("author"), dict) else {}
+            raw_uid = str(au.get("uid") or "").strip()
+            out = {
                 "aweme_id": str(ad.get("aweme_id") or ""),
                 "aweme_type": ad.get("aweme_type"),
                 "allow_comment": st.get("allow_comment"),
@@ -798,6 +800,13 @@ class CommentNetworkCapture:
                 "item_comment_settings": ad.get("item_comment_settings"),
                 "aweme_control": ad.get("aweme_control") if isinstance(ad.get("aweme_control"), dict) else {},
             }
+            if raw_uid and raw_uid != "0":
+                out["author_uid"] = raw_uid
+            if sec := str(au.get("sec_uid") or "").strip():
+                out["author_sec_uid"] = sec
+            if nick := str(au.get("nickname") or "").strip():
+                out["author_nickname"] = nick[:60]
+            return out
         return None
 
     def get_replies_for_cid(self, parent_cid: str) -> List[Dict[str, Any]]:

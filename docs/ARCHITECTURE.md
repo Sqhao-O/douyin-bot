@@ -12,7 +12,8 @@ flowchart TD
 
     subgraph Runtime["1. douyin_bot/runtime/ 站点无关受控 CDP 运行时内核"]
         Config["config.py: DOUYIN_BOT_* 配置 + 回环 CDP 校验 + SEESTARS_* 只读回退"]
-        DB["db.py: SQLite WAL 6表初始化 (busy_timeout=10000)"]
+        DB["db.py: SQLite WAL 8表初始化 (busy_timeout=10000, 含 WITHOUT ROWID 用户正排表)"]
+        UserIdx["user_index.py: O(1) 双键归一正排记忆索引 / 曾用名路由 / 严格准入漏斗"]
         CDP["cdp.py: 零常驻 CDPClient (有界 deque + 懒缓存 globalThis call_js_fn)"]
         NetTap["network.py: 7合1 CDPNetworkTap (loadingFinished 即时拉取 / OPTIONS 过滤 / Protobuf 兼容)"]
         Guards["guards.py: 账号 SHA-256 指纹锁 / 阶梯冷却 / 6桶写熔断 / 白名单 / 敏感词"]
@@ -22,7 +23,7 @@ flowchart TD
     end
 
     subgraph JS["2. douyin_bot/js/ 无痕浏览器匿名纯函数探针"]
-        JSSet["locator.js / fiber_reader.js / composer.js / chat_probe.js / media_probe.js / page_probe.js / safety.js"]
+        JSSet["locator.js / fiber_reader.js / composer.js / chat_probe.js / media_probe.js / page_probe.js / safety.js / dom_skeleton.js"]
     end
 
     subgraph Adapter["3. douyin_bot/adapters/douyin/ 抖音前端与协议契约真源"]

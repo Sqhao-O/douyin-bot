@@ -185,18 +185,7 @@ def is_chat_allowed(
     chat_name: str,
     db_path: Optional[Union[Path, str]] = None,
 ) -> bool:
-    resolved = db._resolve_db_path(db_path)
-    if not resolved.exists():
-        return False
-    try:
-        with db.open_db(resolved, ensure_schema=False) as con:
-            row = con.execute(
-                "SELECT 1 FROM allowed_chats WHERE chat_name IN (?, '*')",
-                (chat_name,),
-            ).fetchone()
-            return row is not None
-    except Exception:
-        return False
+    return bool(check_recipient_whitelist(chat_name, db_path=db_path).get("allowed"))
 
 
 def list_allowed_chats(db_path: Optional[Union[Path, str]] = None) -> List[str]:
@@ -216,12 +205,15 @@ def allow_chat(
     note: str = "added",
     db_path: Optional[Union[Path, str]] = None,
 ) -> None:
+    from . import user_index
+
     resolved = db._resolve_db_path(db_path)
     with db.open_db(resolved, ensure_schema=True) as con:
         con.execute(
             "INSERT OR IGNORE INTO allowed_chats(chat_name, note) VALUES(?, ?)",
             (chat_name, note),
         )
+    user_index.promote_whitelisted_user(chat_name, db_path=resolved)
 
 
 def record_send_log(
@@ -941,8 +933,9 @@ def check_recipient_whitelist(
     recipient: str,
     db_path: Optional[Union[Path, str]] = None,
 ) -> Dict[str, Any]:
-    """Read-only check against allowed_chats whitelist in state.db (exact/normalized match or '*')."""
+    """Read-only check against allowed_chats whitelist in state.db (exact/normalized, '*', or strong-ID user_index alias)."""
     import sqlite3
+    from . import user_index
 
     raw = (recipient or "").strip()
     norm = normalize_recipient_name(raw)
@@ -965,10 +958,7 @@ def check_recipient_whitelist(
         }
     try:
         with db.open_db(resolved, ensure_schema=False) as con:
-            rows = con.execute(
-                "SELECT chat_name FROM allowed_chats WHERE chat_name IN (?, ?, '*')",
-                (raw, norm),
-            ).fetchall()
+            rows = con.execute("SELECT chat_name FROM allowed_chats").fetchall()
     except sqlite3.OperationalError:
         return {
             "allowed": False,
@@ -978,9 +968,39 @@ def check_recipient_whitelist(
             "reason": "allowed_chats_table_missing",
         }
 
-    names = [str(r["chat_name"]) for r in rows if r["chat_name"] is not None]
+    all_names = [str(r["chat_name"]) for r in rows if r["chat_name"] is not None]
     for exact_cand in (raw, norm):
-        if exact_cand in names:
+        if exact_cand in all_names:
+            # Fail-closed against duplicate display names even when raw matches allowed_chats directly
+            if not user_index.is_explicit_user_key(raw):
+                idx_res = user_index.resolve_user(raw, db_path=resolved)
+                if idx_res.get("ambiguous"):
+                    return {
+                        "allowed": False,
+                        "recipient": raw,
+                        "matched_entry": None,
+                        "wildcard": False,
+                        "ambiguous": True,
+                        "candidates": [
+                            {"user_key": c["user_key"], "nickname": c["nickname"], "relation": c["relation"]}
+                            for c in (idx_res.get("candidates") or [])
+                        ],
+                        "reason": "ambiguous_nickname_refused",
+                    }
+                if (
+                    idx_res.get("found")
+                    and idx_res.get("matched_via") == "prev_nick"
+                    and isinstance(idx_res.get("profile"), dict)
+                    and not idx_res["profile"].get("is_group")
+                    and idx_res["profile"].get("relation") != "whitelist"
+                ):
+                    return {
+                        "allowed": False,
+                        "recipient": raw,
+                        "matched_entry": None,
+                        "wildcard": False,
+                        "reason": "prev_nick_entity_not_whitelisted",
+                    }
             return {
                 "allowed": True,
                 "recipient": raw,
@@ -988,13 +1008,38 @@ def check_recipient_whitelist(
                 "wildcard": False,
                 "reason": "exact_match",
             }
-    if "*" in names:
+    if "*" in all_names:
         return {
             "allowed": True,
             "recipient": raw,
             "matched_entry": "*",
             "wildcard": True,
             "reason": "wildcard_match",
+        }
+
+    # Renamed contact/group or @<user_key> alignment via strong-ID user_index (fail-closed on ambiguity)
+    alias = user_index.resolve_whitelist_alias(raw, all_names, db_path=resolved)
+    if alias.get("allowed"):
+        return {
+            "allowed": True,
+            "recipient": raw,
+            "matched_entry": alias.get("matched_entry"),
+            "wildcard": False,
+            "reason": str(alias.get("matched_via") or "user_index_alias"),
+            "resolved_via_user_index": True,
+            "user_key": alias.get("user_key"),
+            "canonical_name": alias.get("canonical_name"),
+            "conversation_id": alias.get("conversation_id") or "",
+        }
+    if alias.get("ambiguous"):
+        return {
+            "allowed": False,
+            "recipient": raw,
+            "matched_entry": None,
+            "wildcard": False,
+            "ambiguous": True,
+            "candidates": alias.get("candidates") or [],
+            "reason": str(alias.get("reason") or "ambiguous_nickname_refused"),
         }
     return {
         "allowed": False,
@@ -1030,17 +1075,14 @@ def evaluate_chat_send_gates(
             blocked_by.append(hit)
     last_sec = None
     with db.open_db(db_path) as con:
-        allowed = con.execute(
-            "SELECT 1 FROM allowed_chats WHERE chat_name IN (?, '*')",
-            (chat,),
-        ).fetchone()
-        if not allowed:
-            blocked_by.append(f"chat_not_in_whitelist:{chat}")
         row = con.execute(
             "SELECT CAST((julianday('now') - julianday(MAX(sent_at))) * 86400 AS INT) s FROM send_log"
         ).fetchone()
         last_sec = row["s"] if row else None
-    return {"blocked_by": blocked_by, "env": env, "last_sec": last_sec}
+    wl = check_recipient_whitelist(chat, db_path=db_path)
+    if not wl.get("allowed"):
+        blocked_by.append(f"chat_not_in_whitelist:{chat}")
+    return {"blocked_by": blocked_by, "env": env, "last_sec": last_sec, "whitelist": wl}
 
 
 def evaluate_ledger_precheck_compat(

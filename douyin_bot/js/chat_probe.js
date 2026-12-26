@@ -90,6 +90,9 @@
         unread_count: typeof unreadCount === "number" ? unreadCount : null,
         badge_count: typeof safeGet(c, "badgeCount") === "number" ? safeGet(c, "badgeCount") : null,
         is_muted: isMuted,
+        is_stranger: Boolean(safeGet(c, "isStrangerConversation")),
+        to_user_id: safeStr(safeGet(c, "toParticipantUserId") || "", 40),
+        to_sec_uid: safeStr(safeGet(c, "toParticipantSecUserId") || "", 120),
         updated_at: toTimestampMs(safeGet(c, "updatedAt")),
         depth: d
       };
@@ -154,6 +157,7 @@
       const flightStatus = safeGet(m, "flightStatus");
       const serverStatus = safeGet(m, "serverStatus");
       const sender = safeStr(safeGet(m, "sender") || safeGet(m, "senderId"), 64);
+      const secSender = safeStr(safeGet(m, "secSender") || "", 120);
       const senderNick = pickNick(safeGet(m, "senderInfo")) || pickNick(safeGet(p, "senderInfo")) || pickNick(safeGet(p, "userInfo")) || safeStr(safeGet(m, "senderName"), 60);
       const msgConvId = safeStr(
         safeGet(m, "conversationId") || safeGet(m, "conversation_id") || (convObj && (safeGet(convObj, "id") || safeGet(convObj, "conversationId"))) || "",
@@ -167,6 +171,7 @@
         msg_type: typeof msgType === "number" ? msgType : null,
         is_from_me: typeof rawIsFromMe === "boolean" ? rawIsFromMe : null,
         sender_id: sender,
+        sec_sender: secSender,
         sender_fiber: senderNick,
         created_at: toTimestampMs(safeGet(m, "createdAt")) || toTimestampMs(safeGet(m, "createTime")) || toTimestampMs(ext ? safeGet(ext, "s:server_message_create_time") : null),
         flight_status: typeof flightStatus === "number" ? flightStatus : null,
@@ -309,6 +314,11 @@
     let f = getReactFiber(el);
     let convId = "";
     let convName = "";
+    let convShortId = "";
+    let toUserId = "";
+    let toSecUid = "";
+    let isGroup = null;
+    let isStranger = null;
     for (let d = 0; d < 25 && f; d++, f = f.return) {
       const p = safeGet(f, "memoizedProps");
       if (!p || typeof p !== "object") continue;
@@ -317,6 +327,13 @@
         if (m && typeof m === "object") {
           const mid = safeStr(safeGet(m, "conversationId") || safeGet(m, "conversation_id") || "", 120);
           if (mid) convId = mid;
+          if (!convShortId) {
+            convShortId = safeStr(safeGet(m, "conversationShortId") || "", 40);
+          }
+          if (isStranger === null) {
+            const rawMs = safeGet(m, "isStrangerMessage");
+            if (typeof rawMs === "boolean") isStranger = rawMs;
+          }
         }
       }
       const convObj = safeGet(p, "conversation")
@@ -326,15 +343,42 @@
           const cid = safeStr(safeGet(convObj, "id") || safeGet(convObj, "conversationId") || "", 120);
           if (cid) convId = cid;
         }
+        if (!convShortId) {
+          convShortId = safeStr(safeGet(convObj, "shortId") || safeGet(convObj, "conversationShortId") || "", 40);
+        }
+        if (!toUserId) {
+          toUserId = safeStr(safeGet(convObj, "toParticipantUserId") || "", 40);
+        }
+        if (!toSecUid) {
+          toSecUid = safeStr(safeGet(convObj, "toParticipantSecUserId") || "", 120);
+        }
+        if (isGroup === null) {
+          const bt = safeGet(convObj, "bizType");
+          const ct = safeGet(convObj, "type");
+          if (bt === 2 || ct === 2 || safeGet(convObj, "isGroup") === true) isGroup = true;
+          else if (bt === 1 || ct === 1) isGroup = false;
+        }
+        if (isStranger === null) {
+          const rawCs = safeGet(convObj, "isStrangerConversation");
+          if (typeof rawCs === "boolean") isStranger = rawCs;
+        }
         if (!convName) {
           const ci = safeGet(convObj, "coreInfo");
           const cn = safeStr((ci && safeGet(ci, "name")) || safeGet(convObj, "name") || "", 80);
           if (cn) convName = cn;
         }
       }
-      if (convId && convName) break;
+      if (convId && convName && convShortId && isStranger !== null && (isGroup === true || (toUserId && toSecUid))) break;
     }
-    return { conversation_id: convId, conversation_name: convName };
+    return {
+      conversation_id: convId,
+      conversation_name: convName,
+      conv_short_id: convShortId,
+      to_user_id: toUserId,
+      to_sec_uid: toSecUid,
+      is_group: isGroup,
+      is_stranger: isStranger
+    };
   };
 
   if (action === "find_visible_conversation") {
@@ -504,6 +548,11 @@
     const msgCount = msgNodes.length;
     let msgConvId = "";
     let msgConvName = "";
+    let msgConvShortId = "";
+    let msgToUserId = "";
+    let msgToSecUid = "";
+    let msgIsGroup = null;
+    let msgIsStranger = null;
     if (msgNodes.length > 0) {
       const sampleIdxs = [0];
       if (msgNodes.length > 1) sampleIdxs.push(msgNodes.length - 1);
@@ -512,7 +561,12 @@
         const mi = readMessageConversationIdentity(msgNodes[idx]);
         if (!msgConvId && mi.conversation_id) msgConvId = mi.conversation_id;
         if (!msgConvName && mi.conversation_name) msgConvName = mi.conversation_name;
-        if (msgConvId && msgConvName) break;
+        if (!msgConvShortId && mi.conv_short_id) msgConvShortId = mi.conv_short_id;
+        if (!msgToUserId && mi.to_user_id) msgToUserId = mi.to_user_id;
+        if (!msgToSecUid && mi.to_sec_uid) msgToSecUid = mi.to_sec_uid;
+        if (msgIsGroup === null && mi.is_group !== null) msgIsGroup = mi.is_group;
+        if (msgIsStranger === null && mi.is_stranger !== null) msgIsStranger = mi.is_stranger;
+        if (msgConvId && msgConvName && msgToUserId && msgToSecUid && msgIsStranger !== null) break;
       }
     }
 
@@ -521,12 +575,22 @@
     let hasInput = false;
     let inputConvId = "";
     let inputConvName = "";
+    let inputConvShortId = "";
+    let inputToUserId = "";
+    let inputToSecUid = "";
+    let inputIsGroup = null;
+    let inputIsStranger = null;
     if (msgInput) {
       hasInput = isVisible(msgInput, 80, 20);
       const inFiber = readConversationFiber(msgInput);
       if (inFiber) {
         inputConvId = inFiber.id || "";
         inputConvName = inFiber.name || "";
+        inputConvShortId = inFiber.short_id || "";
+        inputToUserId = inFiber.to_user_id || "";
+        inputToSecUid = inFiber.to_sec_uid || "";
+        inputIsGroup = typeof inFiber.is_group === "boolean" ? inFiber.is_group : null;
+        inputIsStranger = Boolean(inFiber.is_stranger);
       }
     }
 
@@ -537,6 +601,11 @@
     let sidebarActiveConvId = "";
     let sidebarActiveFiberName = "";
     let sidebarActiveDomTitle = "";
+    let sidebarActiveConvShortId = "";
+    let sidebarActiveToUserId = "";
+    let sidebarActiveToSecUid = "";
+    let sidebarActiveIsGroup = null;
+    let sidebarActiveIsStranger = false;
     if (activeItem) {
       const sf = readConversationFiber(activeItem);
       const sb = extractDomBadges(activeItem);
@@ -544,6 +613,11 @@
       sidebarActiveConvId = (sf && sf.id) ? sf.id : "";
       sidebarActiveFiberName = (sf && sf.name) ? sf.name : "";
       sidebarActiveDomTitle = sc.primaryTitle || "";
+      sidebarActiveConvShortId = (sf && sf.short_id) ? sf.short_id : "";
+      sidebarActiveToUserId = (sf && sf.to_user_id) ? sf.to_user_id : "";
+      sidebarActiveToSecUid = (sf && sf.to_sec_uid) ? sf.to_sec_uid : "";
+      sidebarActiveIsGroup = sf && typeof sf.is_group === "boolean" ? sf.is_group : null;
+      sidebarActiveIsStranger = Boolean(sf && sf.is_stranger);
     }
     const sidebarActiveName = sidebarActiveFiberName || sidebarActiveDomTitle;
 
@@ -620,6 +694,16 @@
       }
     }
 
+    const activeConvShortId = msgConvShortId || inputConvShortId || (paneSidebarConflict ? "" : sidebarActiveConvShortId) || "";
+    const activeToUserId = msgToUserId || inputToUserId || (paneSidebarConflict ? "" : sidebarActiveToUserId) || "";
+    const activeToSecUid = msgToSecUid || inputToSecUid || (paneSidebarConflict ? "" : sidebarActiveToSecUid) || "";
+    const activeIsGroup = msgIsGroup !== null
+      ? msgIsGroup
+      : (inputIsGroup !== null ? inputIsGroup : (paneSidebarConflict ? null : sidebarActiveIsGroup));
+    const activeIsStranger = msgIsStranger !== null
+      ? msgIsStranger
+      : (inputIsStranger !== null ? inputIsStranger : (paneSidebarConflict ? false : sidebarActiveIsStranger));
+
     return {
       ok: true,
       title: rawTitle,
@@ -628,6 +712,11 @@
       msg_count: msgCount,
       has_input: hasInput,
       active_conversation_id: activeConvId,
+      active_conv_short_id: activeConvShortId,
+      active_to_user_id: activeToUserId,
+      active_to_sec_uid: activeToSecUid,
+      active_is_group: activeIsGroup,
+      active_is_stranger: Boolean(activeIsStranger),
       active_conversation_name: activeConvName,
       active_conversation_names: activeConvNames,
       active_name_duplicate_count: activeNameDupCount,
@@ -762,7 +851,11 @@
           is_muted: fiber ? fiber.is_muted : mutedUnread,
           heat_days: badges.heat_days,
           is_group: fiber ? fiber.is_group : null,
+          is_stranger: fiber ? fiber.is_stranger : false,
           conversation_id: fiber ? fiber.id : "",
+          conv_short_id: fiber ? fiber.short_id : "",
+          to_user_id: fiber ? fiber.to_user_id : "",
+          to_sec_uid: fiber ? fiber.to_sec_uid : "",
           has_fail_icon: badges.has_fail_icon,
           time: safeStr(timeStr, 40),
           preview: safeStr(preview, 90),
@@ -807,7 +900,11 @@
           is_muted: row.badges.muted_unread,
           heat_days: row.badges.heat_days,
           is_group: null,
+          is_stranger: false,
           conversation_id: "",
+          conv_short_id: "",
+          to_user_id: "",
+          to_sec_uid: "",
           has_fail_icon: row.badges.has_fail_icon,
           time: tIdx >= 0 ? safeStr(row.lines[tIdx], 40) : "",
           preview: safeStr(tIdx >= 0 ? row.lines.slice(tIdx + 1).join(" ") : row.lines.slice(1).join(" "), 90),
@@ -1046,6 +1143,7 @@
       is_from_me: isFromMe,
       is_from_me_source: (fiber && fiber.is_from_me !== null) ? "fiber" : "geometry",
       sender_id: fiber ? fiber.sender_id : "",
+      sec_sender: fiber ? fiber.sec_sender : "",
       sender_dom: senderDom,
       sender_fiber: fiber ? fiber.sender_fiber : "",
       avatar_alt: avatarAlt,

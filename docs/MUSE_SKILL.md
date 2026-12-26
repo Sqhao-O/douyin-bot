@@ -35,7 +35,7 @@
 5. **路径与端点环境变量**（Pi 侧按需覆盖；优先 `DOUYIN_BOT_*`，只读兼容旧 `SEESTARS_*`）：`DOUYIN_BOT_STATE_DIR`（默认 `~/.local/share/douyin-bot`，旧 `/var/lib/seestars` 仍可回退）、`DOUYIN_BOT_BIN_DIR`、`DOUYIN_BOT_TMP_DIR`（默认 `<system_tmp>/douyin-bot`）、`DOUYIN_BOT_CDP_HTTP`（默认 `http://127.0.0.1:9222`）、`DOUYIN_BOT_LOCKFILE`、`DOUYIN_BOT_CHROMIUM_SERVICE`。
 6. **Agent 写操作确定性 `--task-id` 与统一进程内互斥锁规范**：
    - Muse 发起任何真实写操作（包含 `say`、`reply --send`、`chat-react --send`、`chat-recall --send`、`comment --send`、`like --send`、`favorite --send`、`comment-like --send`、`follow --send`、`share --send`、`engage --send`）时，**必须显式传入本次任务唯一且可复现的 `--task-id <id>`**（例如 `chat_20261223_001`），以便在 SSH 抖动或重试时触发 SQLite `douyin_actions` 5 态账本的跨重试严格幂等保护。
-   - 全部浏览器/CDP 命令（含 `/chat` 全系命令、`canary`、`park-work`）均已纳入 CLI 统一进程内 POSIX 互斥锁保护（仅 `fsm`、`ledger`、`account reset` 等纯本地命令免锁）；`--no-lock` 仅限只读诊断，对 `say` 或任何 `--send` 命令传入 `--no-lock` 会零 CDP 立即返回退出码 `2`。
+   - 全部浏览器/CDP 命令（含 `/chat` 全系命令、`canary`、`park-work`）均已纳入 CLI 统一进程内 POSIX 互斥锁保护（仅 `fsm`、`ledger`、`user`、`account reset` 等纯本地命令免锁）；`--no-lock` 仅限只读诊断，对 `say` 或任何 `--send` 命令传入 `--no-lock` 会零 CDP 立即返回退出码 `2`。
    - 若交互式人工 CLI 省略 `say` / `reply` / `chat-react` / `chat-recall` 的 `--task-id`，工具会自动生成 `auto_<uuid>` 单次审计键入账（不跨调用合并，避免重复发相同短语被误拦截），因此自动化重试链路必须由 Muse 自己传入确定性 `--task-id`（尤其 `chat-recall --target last_me` 严禁无 `--task-id` 盲目重试以免误撤上一条正常消息）。
 
 ---
@@ -139,6 +139,7 @@
 | **状态机与白名单** | `douyin-ctl.py fsm show`<br>`douyin-ctl.py fsm pause [reason]` / `resume [reason]`<br>`douyin-ctl.py fsm clear-cooldown`<br>`douyin-ctl.py fsm allow-chat "示例群聊"` | `show` 汇总 `patrol_state`、`allowed_chats`、`account_lock`、`cooldown` 与近期 `events`；非经用户确认勿随意 `resume`、`clear-cooldown` 或扩充白名单 |
 | **Tab 自愈与停泊** | `douyin-ctl.py ensure-chat`<br>`douyin-ctl.py park-work` | 恢复 `/chat` 水合态；将 `work` Tab 停泊回 `about:blank` 并切回 `chat` 前台 |
 | **5 态账本挂单排障（纯本地免锁）** | `douyin-ctl.py [--wrap-untrusted] ledger list [--pending-only] [--limit 20]`<br>`douyin-ctl.py ledger resolve <task_id> --status CONFIRMED\|FAILED_DEFINITE [--aweme-id <key>] [--action-type <type>] [--note <reason>]` | 零 CDP / 零锁查询最近账本与 `SENDING`/`UNKNOWN_NEED_AUDIT` 挂单；人工或只读核实后显式结案并写入 `events` 审计日志 |
+| **O(1) 用户正排记忆索引（纯本地免锁）** | `douyin-ctl.py [--wrap-untrusted] user list [--relation whitelist\|mutual\|group] [--limit 50]`<br>`douyin-ctl.py [--wrap-untrusted] user get <@user_key\|uid\|sec_uid\|昵称>`<br>`douyin-ctl.py user memo <query> "速记<=120字"` / `user forget <query>` | 确定性双键归一（`uid`+`sec_uid`+`conv_id`），在 `check-inbox`/`read-chat`/`notifications`/`read` 中零往返内联 `user_ctx`，好友或群聊改名后自动对齐白名单与最新会话（重名 fail-closed，可用 `@<user_key>` 精确路由）；与 Muse 原生语义记忆互补，零路人垃圾落盘 |
 | **前端契约只读巡检（Canary）** | `douyin-ctl.py canary --suite core [--sample-aweme 7000000000000000001]`<br>`douyin-ctl.py canary --suite all --dump-sanitized-fixture /tmp/fx` | 零写操作校验 `/chat` 锚点、通用编辑器、热榜、推荐流与作品详情的 DOM/Fiber/XHR 契约健康度；出现漂移时可导出脱敏夹具排障 |
 
 ---
@@ -176,7 +177,7 @@ ssh -o BatchMode=yes <linux-user>@<host-ip> "/opt/douyin-bot/bin/douyin-ctl.py f
 
 ## 4. 轻量行为准则（尊重 Muse 原生记忆）
 
-1. **自然依赖 Muse 原生长期记忆**：偏好、熟人语境与互动脉络直接交给 Muse 原生长期记忆自然沉淀，不在树莓派或云端额外搭建并行的自定义记忆目录树或繁重模板文档。
+1. **自然依赖 Muse 原生长期记忆，与本地确定性正排索引互补**：偏好、熟人语境与长期语义印象交给 Muse 原生记忆自然沉淀；本地 SQLite `user_profiles` 仅承担确定性 ID 双键归一、曾用名防失联、最近 5 条硬事实互动指针与不超过 120 字的极简 `agent_memo`（`user_ctx` 直接内联返回，避免额外 SSH 往返），不在主机或云端搭建繁重并行记忆文件树。
 2. **仅从深度阅读与真实互动中更新印象**：兴趣判断应主要基于真正点开细看（`read`）、认真消化或主动赞/藏/评/分享的作品，不被首页快速划过、未展开消费的噪声流带偏。
 3. **保持低频、错峰与随机化节奏**：公开刷流与社交巡检采用低频、非整点随机时间触发，避免整点机械轮询与短时间密集爆发，贴近自然人类使用节律。
 4. **严守白名单与用户社交边界**：所有站内主动私聊、群聊、卡片分享与公开评论严格遵守用户授权范围与社交分寸；拿不准时优先通过 Muse 私下告知用户，而非越界代发。

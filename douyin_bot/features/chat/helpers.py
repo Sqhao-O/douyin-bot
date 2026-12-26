@@ -72,6 +72,10 @@ def normalize_inbox_conversation(row: Dict[str, Any]) -> Optional[Dict[str, Any]
         out["is_group"] = bool(row.get("is_group"))
     if row.get("has_fail_icon") is True:
         out["has_fail_icon"] = True
+    for opt_k in ("conversation_id", "conv_short_id", "to_user_id", "to_sec_uid"):
+        val = str(row.get(opt_k) or "").strip()
+        if val:
+            out[opt_k] = val
     return out
 
 
@@ -339,6 +343,8 @@ def resolve_chat_messages(
         }
         if sid:
             entry["sender_id"] = sid
+        if sec_s := str(it.get("sec_sender") or "").strip():
+            entry["sec_sender"] = sec_s
         if it.get("is_recalled"):
             entry["is_recalled"] = True
         if time_dom and time_fmt and time_dom != time_fmt:

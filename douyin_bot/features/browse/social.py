@@ -8,6 +8,7 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from douyin_bot.runtime import user_index
 from douyin_bot.runtime.workflow import WriteWorkflowContext, WriteWorkflowRunner
 from .discovery import run_notifications
 from .feed import run_feed, run_hotboard
@@ -322,6 +323,7 @@ def run_follow(
             return
         st["probed"] = True
         raw_user = extract_raw_profile_user(net.get("profile_other"), expected_sec_uid=sec_uid)
+        st["raw_user"] = raw_user if isinstance(raw_user, dict) else {}
         dom_btn = _locate_follow_button_dom(ctx.cdp)
         st["state_before"] = evaluate_follow_state(dom_btn=dom_btn, profile_xhr=raw_user, check_xhr=not st["reuse_loaded"])
         st["satisfied"] = is_follow_state_satisfied(st["state_before"]["state"], unfollow=unfollow)
@@ -590,6 +592,29 @@ def run_follow(
             if outcome.get("pause_for_human"):
                 payload["ok"] = False
                 code = cdpmod.EXIT_CAPTCHA_OR_AUTH
+            if outcome.get("ledger_status") == da.STATUS_CONFIRMED:
+                try:
+                    ru = st.get("raw_user") if isinstance(st.get("raw_user"), dict) else {}
+                    u_uid = str(ru.get("uid") or "").strip()
+                    u_sec = str(ru.get("sec_uid") or sec_uid).strip()
+                    u_nick = str(ru.get("nickname") or "").strip()
+                    st_after = str((payload.get("state_after") or {}).get("state") or "")
+                    rel = "mutual" if st_after == "mutual" else ("following" if not unfollow else "known")
+                    prof = user_index.record_interaction(
+                        act=action_type,
+                        target=u_sec[:64],
+                        dedupe_within_recent=False,
+                        uid=u_uid,
+                        sec_uid=u_sec,
+                        nickname=u_nick,
+                        relation=rel,
+                        allow_relation_downgrade=unfollow,
+                        db_path=ctx.db_path,
+                    )
+                    if prof is not None:
+                        payload["user_key"] = prof["user_key"]
+                except Exception:
+                    pass
         return payload, code
 
     wf = WriteWorkflowRunner(

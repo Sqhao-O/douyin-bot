@@ -8,6 +8,7 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from douyin_bot.runtime import user_index
 from douyin_bot.runtime.workflow import WriteWorkflowContext, WriteWorkflowRunner
 from .common import (
     BUTTON_MIN_SIZE,
@@ -475,6 +476,26 @@ def run_react(
             if outcome.get("pause_for_human"):
                 payload["ok"] = False
                 code = EXIT_CAPTCHA_OR_AUTH
+            if outcome.get("ledger_status") == da.STATUS_CONFIRMED:
+                try:
+                    det = net.get_detail_for_aweme(st["aweme_id"]) or {}
+                    a_uid = str(det.get("author_uid") or "").strip()
+                    a_sec = str(det.get("author_sec_uid") or "").strip()
+                    a_nick = str(det.get("author_nickname") or "").strip()
+                    if a_uid or a_sec:
+                        prof = user_index.record_interaction(
+                            act=action_type,
+                            target=st["aweme_id"],
+                            dedupe_within_recent=True,
+                            uid=a_uid,
+                            sec_uid=a_sec,
+                            nickname=a_nick,
+                            db_path=ctx.db_path,
+                        )
+                        if prof is not None:
+                            payload["user_key"] = prof["user_key"]
+                except Exception:
+                    pass
         return payload, code
 
     wf = WriteWorkflowRunner(

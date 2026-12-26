@@ -496,11 +496,20 @@ class ReactNetworkCapture(rt_network.CDPNetworkTap):
             ad = d.get("aweme_detail") if d.get("status_code") == 0 else None
             if isinstance(ad, dict) and (not aweme_id or str(ad.get("aweme_id") or "") == str(aweme_id)):
                 st = ad.get("statistics") or {}
-                return {
+                au = ad.get("author") if isinstance(ad.get("author"), dict) else {}
+                raw_uid = str(au.get("uid") or "").strip()
+                out = {
                     "aweme_id": str(ad.get("aweme_id") or ""), "aweme_type": ad.get("aweme_type"),
                     "user_digged": ad.get("user_digged"), "collect_stat": ad.get("collect_stat"),
                     "digg_count": st.get("digg_count"), "collect_count": st.get("collect_count"),
                 }
+                if raw_uid and raw_uid != "0":
+                    out["author_uid"] = raw_uid
+                if sec := str(au.get("sec_uid") or "").strip():
+                    out["author_sec_uid"] = sec
+                if nick := str(au.get("nickname") or "").strip():
+                    out["author_nickname"] = nick[:60]
+                return out
         return None
 
     def get_comments_for_aweme(self, aweme_id: str) -> List[Dict[str, Any]]:

@@ -47,6 +47,7 @@ def _build_runtime_cdp_facade(module: types.ModuleType) -> None:
         lock as _lock,
         network as _network,
         safety as _safety,
+        user_index as _user_index,
         workflow as _workflow,
     )
 
@@ -61,6 +62,7 @@ def _build_runtime_cdp_facade(module: types.ModuleType) -> None:
         _diag,
         _guards,
         _interact,
+        _user_index,
         _workflow,
     )
     for owner in owners:

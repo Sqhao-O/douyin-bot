@@ -95,9 +95,9 @@ douyin-bot/
 ├── .github/                       # 双系统 CI 矩阵、/claim 自动认领工作流与脱敏 Issue/PR 模板
 ├── douyin_bot/                    # 分层核心 Python 包
 │   ├── cli.py / __main__.py       # 统一 CLI 路由主入口（douyin-ctl / python -m douyin_bot）
-│   ├── runtime/                   # CDP 底座、网络监听、SQLite WAL 账本、三层护栏、POSIX 锁与写工作流引擎
+│   ├── runtime/                   # CDP 底座、网络监听、SQLite WAL 账本、O(1) 用户正排索引、三层护栏、POSIX 锁与写工作流引擎
 │   ├── adapters/douyin/           # 抖音站点契约唯一真源（选择器、端点、错误码、分级证据仲裁、金丝雀规格）
-│   ├── js/                        # 7 份独立无痕浏览器匿名 JS 探针（零 Runtime.enable / 零 window.__）
+│   ├── js/                        # 8 份独立无痕浏览器匿名 JS 探针（零 Runtime.enable / 零 window.__）
 │   └── features/                  # 业务域模块（read / browse / react / comment / chat / share / canary）
 ├── bin/
 │   ├── douyin-ctl.py              # 向后兼容 CLI 脚本门面（转发至 douyin_bot.cli）
@@ -122,7 +122,7 @@ douyin-bot/
 │   ├── pii-check.py               # 隐私、密钥、内网 IP 与真实 19 位作品 ID 静态扫描器
 │   ├── bootstrap-github-issues.sh # GitHub 标签与首批种子 Issue 幂等初始化脚本（默认 dry-run）
 │   └── sync-{to,from}-pi.sh       # 远程常驻主机双向安全同步脚本（含状态目录迁移辅助）
-└── tests/                         # 440+ 离线单元测试 + tests/fixtures/ 13 份脱敏 DOM/XHR 夹具
+└── tests/                         # 450+ 离线单元测试 + tests/fixtures/ 13 份脱敏 DOM/XHR 夹具
 ```
 
 ---
@@ -132,9 +132,9 @@ douyin-bot/
 | 场景 | 命令示例 |
 | :--- | :--- |
 | **状态体检、`/chat` 自愈与契约巡检** | `douyin-ctl status [--ensure-chat]`（含 `account_lock` / `cooldown` / `write_fuse`）<br>`douyin-ctl ensure-chat` 或 `./bin/healthcheck.py`<br>`douyin-ctl canary [--suite core\|chat\|work\|all] [--sample-aweme <ID>] [--dump-sanitized-fixture <dir>]` |
-| **账号指纹锁、状态机与账本排障** | `douyin-ctl account status\|bind\|reset`<br>`douyin-ctl fsm show\|pause\|resume\|clear-cooldown`<br>`douyin-ctl fsm allow-chat "示例群聊"`<br>`douyin-ctl [--wrap-untrusted] ledger list [--pending-only] [--limit 20]`<br>`douyin-ctl ledger resolve <task_id> --status CONFIRMED\|FAILED_DEFINITE [--aweme-id <key>] [--note <reason>]` |
+| **账号指纹锁、状态机、账本与用户记忆索引** | `douyin-ctl account status\|bind\|reset`<br>`douyin-ctl fsm show\|pause\|resume\|clear-cooldown`<br>`douyin-ctl fsm allow-chat "示例群聊"`<br>`douyin-ctl [--wrap-untrusted] ledger list [--pending-only] [--limit 20]`<br>`douyin-ctl ledger resolve <task_id> --status CONFIRMED\|FAILED_DEFINITE [--aweme-id <key>] [--note <reason>]`<br>`douyin-ctl [--wrap-untrusted] user get\|memo\|list\|forget ...`（本地 O(1) 正排身份与互动记忆，好友/群改名不断联） |
 | **巡检私信/群未读（火花与真实未读分离）** | `douyin-ctl [--wrap-untrusted] check-inbox` |
-| **读取会话消息（支持上翻加载历史）** | `douyin-ctl [--wrap-untrusted] read-chat "示例群聊" --limit 15 [--scroll-up 2]` |
+| **读取会话消息（支持上翻加载历史与曾用名 / `@user_key` 路由）** | `douyin-ctl [--wrap-untrusted] read-chat "示例群聊" --limit 15 [--scroll-up 2]`（亦支持 `@u:<uid>` / `@g:<id>`） |
 | **发送私聊 / 群聊（5 态账本 + 三模态验真）** | `douyin-ctl say "示例群聊" "收到啦" [--task-id chat_001]`<br>`douyin-ctl say "示例好友" --image /tmp/demo.png [--task-id img_001]`<br>`douyin-ctl say "示例群聊" "看到了" --quote last_other --mention "群成员昵称" [--task-id q_001]` |
 | **私聊演练 / 表情回应 / 撤回本人消息** | `douyin-ctl reply --chat "示例群聊" --quote last_other --text "演练"`（默认 `dry-run` 零发送）<br>`douyin-ctl chat-react "示例群聊" --target last_other --emoji 微笑 [--task-id cr1] [--send]`<br>`douyin-ctl chat-recall "示例好友" --target <msg_id\|last_me> [--task-id rc1] [--send]` |
 | **从创作者主页发起私信（严守双 Tab 隔离）** | `douyin-ctl dm-user <sec_uid或主页URL> [--no-park]` |

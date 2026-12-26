@@ -50,6 +50,7 @@ from .note import _read_note_on_page, run_read_note
 from .replies import _read_comments_on_page, run_comments
 from .video import _read_video_on_page, run_read_video
 from douyin_bot.js import call_js_asset
+from douyin_bot.runtime import user_index
 from .article import run_read_article
 
 
@@ -60,6 +61,33 @@ def _probe_page_type_dom(cdp: CDPClient) -> Dict[str, Any]:
         args={"action": "page_type_dom"},
         prefer_eval_for_stub=True,
     ) or {}
+
+
+def _attach_author_user_ctx(
+    result: Dict[str, Any],
+    *,
+    detail_obj: Optional[Dict[str, Any]] = None,
+    db_path: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Read-only O(1) lookup of indexed author (ZERO writes on read!)."""
+    if not isinstance(result, dict):
+        return result
+    try:
+        sec_uid = str(result.get("author_sec_uid") or "").strip()
+        uid = ""
+        if isinstance(detail_obj, dict) and isinstance(detail_obj.get("author"), dict):
+            raw_uid = str(detail_obj["author"].get("uid") or "").strip()
+            uid = "" if raw_uid == "0" else raw_uid
+            if not sec_uid:
+                sec_uid = str(detail_obj["author"].get("sec_uid") or "").strip()
+        if not (uid or sec_uid):
+            return result
+        ctx = user_index.lookup_user_ctx(uid=uid, sec_uid=sec_uid, db_path=db_path)
+        if ctx is not None:
+            result["user_ctx"] = ctx
+    except Exception:
+        pass
+    return result
 
 
 def _summarize_detect_info(detect_info: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
@@ -522,6 +550,7 @@ def main() -> None:
 
 __all__ = [
     "_probe_page_type_dom",
+    "_attach_author_user_ctx",
     "_summarize_detect_info",
     "_extract_work_stats",
     "_detect_work_on_page",
