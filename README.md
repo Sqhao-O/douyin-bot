@@ -122,7 +122,7 @@ douyin-bot/
 │   ├── pii-check.py               # 隐私、密钥、内网 IP 与真实 19 位作品 ID 静态扫描器
 │   ├── bootstrap-github-issues.sh # GitHub 标签与首批种子 Issue 幂等初始化脚本（默认 dry-run）
 │   └── sync-{to,from}-pi.sh       # 远程常驻主机双向安全同步脚本（含状态目录迁移辅助）
-└── tests/                         # 360+ 离线单元测试 + tests/fixtures/ 13 份脱敏 DOM/XHR 夹具
+└── tests/                         # 440+ 离线单元测试 + tests/fixtures/ 13 份脱敏 DOM/XHR 夹具
 ```
 
 ---
@@ -132,11 +132,11 @@ douyin-bot/
 | 场景 | 命令示例 |
 | :--- | :--- |
 | **状态体检、`/chat` 自愈与契约巡检** | `douyin-ctl status [--ensure-chat]`（含 `account_lock` / `cooldown` / `write_fuse`）<br>`douyin-ctl ensure-chat` 或 `./bin/healthcheck.py`<br>`douyin-ctl canary [--suite core\|chat\|work\|all] [--sample-aweme <ID>] [--dump-sanitized-fixture <dir>]` |
-| **账号指纹锁与状态机/冷却/白名单** | `douyin-ctl account status\|bind\|reset`<br>`douyin-ctl fsm show\|pause\|resume\|clear-cooldown`<br>`douyin-ctl fsm allow-chat "示例群聊"` |
+| **账号指纹锁、状态机与账本排障** | `douyin-ctl account status\|bind\|reset`<br>`douyin-ctl fsm show\|pause\|resume\|clear-cooldown`<br>`douyin-ctl fsm allow-chat "示例群聊"`<br>`douyin-ctl [--wrap-untrusted] ledger list [--pending-only] [--limit 20]`<br>`douyin-ctl ledger resolve <task_id> --status CONFIRMED\|FAILED_DEFINITE [--aweme-id <key>] [--note <reason>]` |
 | **巡检私信/群未读（火花与真实未读分离）** | `douyin-ctl [--wrap-untrusted] check-inbox` |
 | **读取会话消息（支持上翻加载历史）** | `douyin-ctl [--wrap-untrusted] read-chat "示例群聊" --limit 15 [--scroll-up 2]` |
 | **发送私聊 / 群聊（5 态账本 + 三模态验真）** | `douyin-ctl say "示例群聊" "收到啦" [--task-id chat_001]`<br>`douyin-ctl say "示例好友" --image /tmp/demo.png [--task-id img_001]`<br>`douyin-ctl say "示例群聊" "看到了" --quote last_other --mention "群成员昵称" [--task-id q_001]` |
-| **私聊演练 / 表情回应 / 撤回本人消息** | `douyin-ctl reply --chat "示例群聊" --quote last_other --text "演练"`（默认 `dry-run` 零发送）<br>`douyin-ctl chat-react "示例群聊" --target last_other --emoji 微笑 [--send]`<br>`douyin-ctl chat-recall "示例好友" --target last_me [--send]` |
+| **私聊演练 / 表情回应 / 撤回本人消息** | `douyin-ctl reply --chat "示例群聊" --quote last_other --text "演练"`（默认 `dry-run` 零发送）<br>`douyin-ctl chat-react "示例群聊" --target last_other --emoji 微笑 [--task-id cr1] [--send]`<br>`douyin-ctl chat-recall "示例好友" --target <msg_id\|last_me> [--task-id rc1] [--send]` |
 | **从创作者主页发起私信（严守双 Tab 隔离）** | `douyin-ctl dm-user <sec_uid或主页URL> [--no-park]` |
 | **互动通知、搜索与个人主页** | `douyin-ctl [--wrap-untrusted] notifications [--category all\|like\|comment\|at\|follow] [--unread-only]`<br>`douyin-ctl [--wrap-untrusted] search "关键词" [--type general\|user] --limit 10`<br>`douyin-ctl [--wrap-untrusted] profile self\|<sec_uid> [--tab posts\|likes\|favorites] --limit 10` |
 | **拟人顺序刷流与实时热榜** | `douyin-ctl [--wrap-untrusted] feed --source recommend\|follow\|friend --browse 6 --dwell 1.8,4.0 --skip-live --park`<br>`douyin-ctl [--wrap-untrusted] hotboard [--limit 20] [--include-trending]` |
@@ -147,12 +147,12 @@ douyin-bot/
 ### 统一退出码契约
 
 - `0`：成功（`CONFIRMED` / 远端已生效 `already` 零点击 / `dry-run` 通过 / 幂等查重跳过）
-- `2`：参数非法、拒绝 `/chat` 越界目标或命中敏感外发信息拦截
+- `2`：参数非法、拒绝 `/chat` 越界目标、写命令违规传入 `--no-lock` 或命中敏感外发信息拦截
 - `3`：检测到验证码 / 安全验证 / 登录失效 / `PAUSED_FOR_HUMAN`（**必须立即中止自动化交由人工处理**）
 - `4`：明确业务或定位失败（`FAILED_DEFINITE`；若 `rate_limited=true` 自动记入阶梯退避冷却；DOM 失败可附 `diag_screenshot`）
-- `5`：被安全护栏或账本门禁拦截（`account_mismatch`、`rate_limit_cooldown_active`、`write_fuse_tripped`、非白名单或 `ALLOW_SEND!=1`）
-- `6`：`UNKNOWN_NEED_AUDIT`（提交状态未决；**严禁盲目自动重试**，须先只读核实远端状态后再显式 `--audit-retry`）
-- `75`：互斥锁忙或等待锁超时（`stdout` 输出 `lock_busy` / `lock_wait_timeout` JSON）
+- `5`：被安全护栏或账本门禁拦截（`account_mismatch`、`rate_limit_cooldown_active`、`write_fuse_tripped`、非白名单或 `ALLOW_SEND!=1`，全系写命令含 `/chat` `--send`/`say` 均零 CDP 拦截）
+- `6`：`UNKNOWN_NEED_AUDIT`（提交状态未决；**严禁盲目自动重试**，须先通过 `ledger list --pending-only` 与只读命令核实远端状态后，再视模态选择 `--audit-retry` 或 `ledger resolve` 结案）
+- `75`：CLI 进程内互斥锁忙或等待锁超时（`stdout` 输出 `lock_busy` / `lock_wait_timeout` JSON，含 `holder` 信息）
 
 ---
 
