@@ -35,6 +35,8 @@ import douyin_read  # noqa: E402
 import douyin_share  # noqa: E402
 from douyin_bot.features.canary import runner as canary_runner  # noqa: E402
 from douyin_bot.features.chat import actions as chat_actions
+from douyin_bot.features.chat import im_emoji as chat_im_emoji
+from douyin_bot.features.chat import im_file as chat_im_file
 from douyin_bot.features.chat import im_sender as chat_im_sender  # noqa: E402
 from douyin_bot.features.chat import composer_ops as chat_composer  # noqa: E402
 from douyin_bot.features.chat import helpers as chat_helpers  # noqa: E402
@@ -561,6 +563,53 @@ def cmd_say_raw(args: argparse.Namespace) -> None:
     out_json(payload, code)
 
 
+def cmd_list_emojis(args: argparse.Namespace) -> None:
+    payload, code = chat_im_emoji.run_list_emojis(
+        source=str(getattr(args, "source", "all") or "all"),
+        query=str(getattr(args, "query", "") or ""),
+        limit=int(getattr(args, "limit", 30) or 30),
+        connect_chat_fn=connect_chat_hydrated,
+    )
+    out_json(payload, code)
+
+
+def cmd_say_emoji(args: argparse.Namespace) -> None:
+    payload, code = chat_im_emoji.run_say_emoji(
+        args.chat,
+        emoji_id=str(getattr(args, "emoji_id", "") or ""),
+        query=str(getattr(args, "query", "") or ""),
+        source=str(getattr(args, "source", "all") or "all"),
+        gif_path=str(getattr(args, "gif", "") or ""),
+        send=bool(getattr(args, "send", False)),
+        task_id=(getattr(args, "task_id", None) or "").strip() or None,
+        audit_retry=bool(getattr(args, "audit_retry", False)),
+        max_attempts=int(getattr(args, "max_attempts", 2) or 2),
+        db_path=STATE_DB,
+        send_env_file=SEND_ENV_FILE,
+        connect_chat_fn=connect_chat_hydrated,
+        health_check_fn=check_page_health,
+        ensure_open_fn=douyin_chat.ensure_conversation_open,
+    )
+    out_json(payload, code)
+
+
+def cmd_say_file(args: argparse.Namespace) -> None:
+    payload, code = chat_im_file.run_say_file(
+        args.chat,
+        args.file,
+        send=bool(getattr(args, "send", False)),
+        task_id=(getattr(args, "task_id", None) or "").strip() or None,
+        audit_retry=bool(getattr(args, "audit_retry", False)),
+        max_attempts=int(getattr(args, "max_attempts", 2) or 2),
+        db_path=STATE_DB,
+        send_env_file=SEND_ENV_FILE,
+        connect_chat_fn=connect_chat_hydrated,
+        health_check_fn=check_page_health,
+        ensure_open_fn=douyin_chat.ensure_conversation_open,
+    )
+    out_json(payload, code)
+
+
 def cmd_chat_react(args: argparse.Namespace) -> None:
     payload, code = chat_actions.run_chat_react(
         args.chat,
@@ -1030,6 +1079,42 @@ def build_parser() -> argparse.ArgumentParser:
     p_say_raw.add_argument("--max-attempts", type=int, default=2, help="账本最大尝试次数（默认 2）")
     p_say_raw.add_argument("--send", action="store_true", default=False, help="真实派发 cmd 100（仍受 send.env 与白名单门禁保护）")
     p_say_raw.set_defaults(fn=cmd_say_raw)
+
+    p_list_emojis = sub.add_parser(
+        "list-emojis",
+        help="只读拉取当前账号可复用的收藏/热门大表情目录（type=5，供 say-emoji 零上传发送）",
+    )
+    p_list_emojis.add_argument("--source", choices=["all", "favorite", "trending"], default="all")
+    p_list_emojis.add_argument("--query", default="", help="按名称/作者/ID 关键词筛选")
+    p_list_emojis.add_argument("--limit", type=int, default=30, help="最多返回条数（默认 30）")
+    p_list_emojis.set_defaults(fn=cmd_list_emojis)
+
+    p_say_emoji = sub.add_parser(
+        "say-emoji",
+        help="发送原生自定义/热门大表情（type=5 零上传）或本地 GIF 动图（type=27/2703），默认 dry-run，--send 执行",
+    )
+    p_say_emoji.add_argument("chat", help="目标会话名称或 @user_key")
+    p_say_emoji.add_argument("--emoji-id", default="", help="list-emojis 返回的表情 ID（路线 1 零上传）")
+    p_say_emoji.add_argument("--query", default="", help="按关键词匹配表情（路线 1 零上传）")
+    p_say_emoji.add_argument("--source", choices=["all", "favorite", "trending"], default="all")
+    p_say_emoji.add_argument("--gif", default="", help="本地 .gif 动图路径（路线 2 上传为 type=27/2703）")
+    p_say_emoji.add_argument("--task-id", default="", help="可选 5 态账本幂等键")
+    p_say_emoji.add_argument("--audit-retry", action="store_true", default=False)
+    p_say_emoji.add_argument("--max-attempts", type=int, default=2)
+    p_say_emoji.add_argument("--send", action="store_true", default=False, help="真实派发（仍受 send.env 与白名单门禁保护）")
+    p_say_emoji.set_defaults(fn=cmd_say_emoji)
+
+    p_say_file = sub.add_parser(
+        "say-file",
+        help="发送原生文件消息（type=150/15001，默认 dry-run，--send 经上传底座与 cmd 100 发送）",
+    )
+    p_say_file.add_argument("chat", help="目标会话名称或 @user_key")
+    p_say_file.add_argument("file", help="本地文件路径（<=20MB）")
+    p_say_file.add_argument("--task-id", default="", help="可选 5 态账本幂等键")
+    p_say_file.add_argument("--audit-retry", action="store_true", default=False)
+    p_say_file.add_argument("--max-attempts", type=int, default=2)
+    p_say_file.add_argument("--send", action="store_true", default=False, help="真实上传并发送（仍受 send.env 与白名单门禁保护）")
+    p_say_file.set_defaults(fn=cmd_say_file)
 
     p_creact = sub.add_parser("chat-react", help="对私聊/群聊中单条消息进行表情回应（右键气泡，支持 --task-id 5 态幂等，默认 dry-run，--send 执行）")
     p_creact.add_argument("chat", help="会话名称")

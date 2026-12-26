@@ -9,6 +9,20 @@ from .actions import (
     run_read_chat,
     send_chat_message,
 )
+from .im_emoji import (
+    build_emoji_type5_content,
+    build_gif_type27_content,
+    fetch_emoji_catalog,
+    run_list_emojis,
+    run_say_emoji,
+    sanitize_emoji_item_for_output,
+    select_emoji_item,
+    validate_local_gif,
+)
+from .im_file import (
+    build_file_type150_content,
+    run_say_file,
+)
 from .im_sender import (
     VOICE_SEND_GATE_ENV,
     is_voice_send_enabled,
@@ -142,6 +156,16 @@ __all__ = [
     "run_chat_react",
     "run_chat_recall",
     "run_dm_user",
+    "build_emoji_type5_content",
+    "build_gif_type27_content",
+    "fetch_emoji_catalog",
+    "run_list_emojis",
+    "run_say_emoji",
+    "sanitize_emoji_item_for_output",
+    "select_emoji_item",
+    "validate_local_gif",
+    "build_file_type150_content",
+    "run_say_file",
     "VOICE_SEND_GATE_ENV",
     "is_voice_send_enabled",
     "probe_conversation_context",
