@@ -21,13 +21,13 @@ description: Control a user's logged-in local Douyin Web browser safely via zero
    ```
    若 `fsm_state == "PAUSED_FOR_HUMAN"`、`page.captcha_detected == true` 或 `page.logged_in == false`，**立即停止所有抖音调用并通知用户人工扫码/过验证码**。
 3. **写操作三铁律（默认演练 + 确定性 `--task-id` + 严守门禁与互斥锁）**：
-   - 所有写命令（`say`、`reply --send`、`chat-react --send`、`chat-recall --send`、`comment --send`、`like --send`、`favorite --send`、`comment-like --send`、`follow --send`、`share --send`、`engage --send`）**必须显式传入本次任务唯一且可复现的 `--task-id <id>`**（例如 `cmt_20261223_01`），触发 SQLite 5 态账本防重；
+   - 所有写命令（`say`、`reply --send`、`say-emoji --send`、`say-file --send`、`say-raw --send`、`chat-react --send`、`chat-recall --send`、`comment --send`、`like --send`、`favorite --send`、`comment-like --send`、`follow --send`、`share --send`、`engage --send`）**必须显式传入本次任务唯一且可复现的 `--task-id <id>`**（例如 `cmt_20261223_01`），触发 SQLite 5 态账本防重；
    - 所有浏览器命令（含 `/chat` 全系与 `canary`）均受统一 CLI 进程内 POSIX 文件锁保护（仅 `fsm` / `ledger` / `user` / `account reset` 等纯本地命令免锁）；`--no-lock` 仅限只读诊断，**任何写意图命令（`say` 或带 `--send`）传入 `--no-lock` 会零 CDP 开销直接返回退出码 `2`**；
    - `/chat` 写命令在显式要求发送（`say` 或 `--send`）但未通过 `send.env` / 白名单 / 退避冷却 / 写熔断门禁时，会零浏览器开销直接返回退出码 **`5`**（命中敏感词返 `2`、`PAUSED_FOR_HUMAN` 返 `3`），绝不静默降级 `dry-run` 返 `0`；
    - `comment` 与 `engage` 默认查重策略为 **`--dedupe same-text`**（按 UID / 规范化精确昵称比对，防昵称子串误伤并允许同一作品发表不同文案的新评论；如需“同作品仅评一次”可显式传 `--dedupe any`）；
    - 未经用户明确授权，绝不自行修改 `~/.local/share/douyin-bot/send.env`、绝不擅自执行 `fsm allow-chat` 扩充白名单或 `fsm clear-cooldown` 清除风控冷却。
 4. **双 Tab 隔离与收尾停泊**：
-   - `/chat` 仅允许由 `check-inbox` / `read-chat` / `reply` / `say` / `chat-react` / `chat-recall` 访问；
+   - `/chat` 仅允许由 `check-inbox` / `read-chat` / `list-emojis` / `reply` / `say` / `say-emoji` / `say-file` / `say-raw` / `chat-react` / `chat-recall` 访问；
    - 若使用了 `read --keep-page`，后续紧跟 `engage --reuse-if-loaded`，整条任务链结束务必确认已停泊（不确定时执行 `douyin-ctl park-work`）。
 
 ## 2. 高频命令速查
@@ -37,9 +37,10 @@ description: Control a user's logged-in local Douyin Web browser safely via zero
 douyin-ctl status [--ensure-chat]
 douyin-ctl canary --suite core
 
-# 2. 消息与互动通知巡检（开启不可信内容边界包裹）
+# 2. 消息与互动通知巡检（开启不可信内容边界包裹；read-chat 自动脱敏解析语音/文件/自定义表情/视频）
 douyin-ctl --wrap-untrusted check-inbox
 douyin-ctl --wrap-untrusted read-chat "示例群聊" --limit 15
+douyin-ctl --wrap-untrusted list-emojis --source all --limit 30
 douyin-ctl --wrap-untrusted notifications --category all --limit 20 --unread-only
 
 # 3. 深度阅读作品（自动识别视频/图文/长文，优先原生软字幕与章节，按需拼图与单声道音轨）
@@ -53,6 +54,8 @@ douyin-ctl --wrap-untrusted feed --source recommend --browse 6 --dwell 1.8,4.0 -
 # 5. 受控写操作（首次可省略 --send 先跑 dry-run 演练，真实发送必传 --task-id）
 douyin-ctl reply --chat "示例群聊" --quote last_other --text "演练回复"
 douyin-ctl say "示例群聊" "正式回复" --quote last_other --task-id chat_20261223_01
+douyin-ctl say-emoji "示例好友" --emoji-id <id> --task-id em_20261223_01 --send   # 或 --query "关键词" / --gif /tmp/demo.gif
+douyin-ctl say-file "示例好友" /tmp/demo.pdf --task-id file_20261223_01 --send
 douyin-ctl chat-react "示例群聊" --target last_other --emoji 微笑 --task-id cr_20261223_01 --send
 douyin-ctl chat-recall "示例好友" --target <msg_id> --task-id rcl_20261223_01 --send
 douyin-ctl engage 7000000000000000001 --like --comment "很有启发" --task-id eng_20261223_01 --send

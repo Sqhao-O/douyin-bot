@@ -122,7 +122,7 @@ douyin-bot/
 │   ├── pii-check.py               # 隐私、密钥、内网 IP 与真实 19 位作品 ID 静态扫描器
 │   ├── bootstrap-github-issues.sh # GitHub 标签与首批种子 Issue 幂等初始化脚本（默认 dry-run）
 │   └── sync-{to,from}-pi.sh       # 远程常驻主机双向安全同步脚本（含状态目录迁移辅助）
-└── tests/                         # 450+ 离线单元测试 + tests/fixtures/ 13 份脱敏 DOM/XHR 夹具
+└── tests/                         # 480+ 离线单元测试 + tests/fixtures/ 14 份脱敏 DOM/XHR 夹具
 ```
 
 ---
@@ -134,8 +134,9 @@ douyin-bot/
 | **状态体检、`/chat` 自愈与契约巡检** | `douyin-ctl status [--ensure-chat]`（含 `account_lock` / `cooldown` / `write_fuse`）<br>`douyin-ctl ensure-chat` 或 `./bin/healthcheck.py`<br>`douyin-ctl canary [--suite core\|chat\|work\|all] [--sample-aweme <ID>] [--dump-sanitized-fixture <dir>]` |
 | **账号指纹锁、状态机、账本与用户记忆索引** | `douyin-ctl account status\|bind\|reset`<br>`douyin-ctl fsm show\|pause\|resume\|clear-cooldown`<br>`douyin-ctl fsm allow-chat "示例群聊"`<br>`douyin-ctl [--wrap-untrusted] ledger list [--pending-only] [--limit 20]`<br>`douyin-ctl ledger resolve <task_id> --status CONFIRMED\|FAILED_DEFINITE [--aweme-id <key>] [--note <reason>]`<br>`douyin-ctl [--wrap-untrusted] user get\|memo\|list\|forget ...`（本地 O(1) 正排身份与互动记忆，好友/群改名不断联） |
 | **巡检私信/群未读（火花与真实未读分离）** | `douyin-ctl [--wrap-untrusted] check-inbox` |
-| **读取会话消息（支持上翻加载历史与曾用名 / `@user_key` 路由）** | `douyin-ctl [--wrap-untrusted] read-chat "示例群聊" --limit 15 [--scroll-up 2]`（亦支持 `@u:<uid>` / `@g:<id>`） |
+| **读取会话消息（含富媒体结构化解析与曾用名 / `@user_key` 路由）** | `douyin-ctl [--wrap-untrusted] read-chat "示例群聊" --limit 15 [--scroll-up 2]`（自动脱敏解析语音/文件/自定义表情/视频；亦支持 `@u:<uid>` / `@g:<id>`） |
 | **发送私聊 / 群聊（5 态账本 + 三模态验真）** | `douyin-ctl say "示例群聊" "收到啦" [--task-id chat_001]`<br>`douyin-ctl say "示例好友" --image /tmp/demo.png [--task-id img_001]`<br>`douyin-ctl say "示例群聊" "看到了" --quote last_other --mention "群成员昵称" [--task-id q_001]` |
+| **收藏表情、本地 GIF 动图与文件（主机侧直传 + `cmd 100`）** | `douyin-ctl [--wrap-untrusted] list-emojis [--source all\|favorite\|trending] [--query "关键词"]`<br>`douyin-ctl say-emoji "示例好友" --emoji-id <id>\|--query "关键词"\|--gif /tmp/demo.gif [--task-id em1] [--send]`<br>`douyin-ctl say-file "示例好友" /tmp/demo.pdf [--task-id f1] [--send]`<br>`douyin-ctl say-raw "示例好友" --message-type <type> --content-json '<json>' [--task-id r1] [--send]`（默认 `dry-run`，严格类型白名单与影子过滤熔断） |
 | **私聊演练 / 表情回应 / 撤回本人消息** | `douyin-ctl reply --chat "示例群聊" --quote last_other --text "演练"`（默认 `dry-run` 零发送）<br>`douyin-ctl chat-react "示例群聊" --target last_other --emoji 微笑 [--task-id cr1] [--send]`<br>`douyin-ctl chat-recall "示例好友" --target <msg_id\|last_me> [--task-id rc1] [--send]` |
 | **从创作者主页发起私信（严守双 Tab 隔离）** | `douyin-ctl dm-user <sec_uid或主页URL> [--no-park]` |
 | **互动通知、搜索与个人主页** | `douyin-ctl [--wrap-untrusted] notifications [--category all\|like\|comment\|at\|follow] [--unread-only]`<br>`douyin-ctl [--wrap-untrusted] search "关键词" [--type general\|user] --limit 10`<br>`douyin-ctl [--wrap-untrusted] profile self\|<sec_uid> [--tab posts\|likes\|favorites] --limit 10` |
