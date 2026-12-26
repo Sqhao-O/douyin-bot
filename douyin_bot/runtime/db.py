@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 douyin_bot.runtime.db — Unified SQLite connection factory, WAL + busy_timeout=10000,
-and complete 6-table schema initialization (zero missing-table crashes on empty DBs).
+and complete 8-table schema initialization (zero missing-table crashes on empty DBs).
 """
 from __future__ import annotations
 
@@ -23,6 +23,8 @@ REQUIRED_TABLES = frozenset({
     "allowed_chats",
     "send_log",
     "douyin_actions",
+    "user_profiles",
+    "user_aliases",
 })
 
 _SCHEMA_STATEMENTS: Tuple[str, ...] = (
@@ -96,6 +98,35 @@ _SCHEMA_STATEMENTS: Tuple[str, ...] = (
     CREATE INDEX IF NOT EXISTS idx_douyin_actions_aweme
         ON douyin_actions(aweme_id, action_type)
     """,
+    """
+    CREATE TABLE IF NOT EXISTS user_profiles (
+        user_key TEXT PRIMARY KEY,
+        uid TEXT NOT NULL DEFAULT '',
+        sec_uid TEXT NOT NULL DEFAULT '',
+        conv_id TEXT NOT NULL DEFAULT '',
+        conv_short_id TEXT NOT NULL DEFAULT '',
+        nickname TEXT NOT NULL DEFAULT '',
+        prev_nicknames_json TEXT NOT NULL DEFAULT '[]',
+        relation TEXT NOT NULL DEFAULT 'known',
+        interact_count INTEGER NOT NULL DEFAULT 0,
+        last_interactions_json TEXT NOT NULL DEFAULT '[]',
+        agent_memo TEXT NOT NULL DEFAULT '',
+        first_seen_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    ) WITHOUT ROWID
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS user_aliases (
+        alias_kind TEXT NOT NULL,
+        alias_val TEXT NOT NULL,
+        user_key TEXT NOT NULL,
+        PRIMARY KEY (alias_kind, alias_val, user_key)
+    ) WITHOUT ROWID
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_user_aliases_user_key
+        ON user_aliases(user_key)
+    """,
 )
 
 STATE_SCHEMA_SQL: str = ";\n".join(stmt.strip() for stmt in _SCHEMA_STATEMENTS) + ";\n"
@@ -165,7 +196,7 @@ def connect_db(
 
 
 def init_db(db_path: Optional[Union[Path, str]] = None) -> Path:
-    """Ensure DB file exists with WAL mode and all 6 required tables & indexes."""
+    """Ensure DB file exists with WAL mode and all required tables & indexes."""
     resolved = _resolve_db_path(db_path)
     with open_db(resolved, ensure_schema=True):
         pass

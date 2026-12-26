@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from douyin_bot.runtime import cdp as cdp_mod
-from douyin_bot.runtime import config, db, diag, interact, ledger, safety
+from douyin_bot.runtime import config, db, diag, interact, ledger, safety, user_index
 from douyin_bot.runtime.io_contract import maybe_prepare_json_output, sanitize_surrogates
 from douyin_bot.runtime.workflow import WriteWorkflowContext, WriteWorkflowRunner
 from .helpers import (
@@ -551,6 +551,7 @@ def run_comment(
 
             st["item_nonce"] = find_res.get("item_nonce")
             st["reply_target_info"] = find_res.get("target_comment") or {}
+            st["reply_target_xhr"] = find_res.get("xhr_comment") or {}
             resolved_target_cid = (st["reply_target_info"].get("cid") or "").strip()
             st["ledger_target"], st["ledger_action_type"] = resolve_comment_ledger_key(
                 aweme_id, reply_to=reply_to, target_cid=resolved_target_cid
@@ -1351,6 +1352,34 @@ def run_comment(
             if outcome.get("pause_for_human"):
                 payload["ok"] = False
                 code = EXIT_CAPTCHA_OR_AUTH
+            if outcome.get("ledger_status") == ledger.STATUS_CONFIRMED:
+                try:
+                    t_uid = t_sec = t_nick = ""
+                    if is_reply:
+                        rt = st.get("reply_target_info") if isinstance(st.get("reply_target_info"), dict) else {}
+                        rx = st.get("reply_target_xhr") if isinstance(st.get("reply_target_xhr"), dict) else {}
+                        t_uid = str(rt.get("author_uid") or rt.get("uid") or rx.get("author_uid") or rx.get("uid") or "").strip()
+                        t_sec = str(rt.get("author_sec_uid") or rt.get("sec_uid") or rx.get("author_sec_uid") or rx.get("sec_uid") or "").strip()
+                        t_nick = str(rt.get("author") or rx.get("author") or "").strip()
+                    else:
+                        det = net.get_detail_for_aweme(st["aweme_id"]) or {}
+                        t_uid = str(det.get("author_uid") or "").strip()
+                        t_sec = str(det.get("author_sec_uid") or "").strip()
+                        t_nick = str(det.get("author_nickname") or "").strip()
+                    if t_uid or t_sec:
+                        prof = user_index.record_interaction(
+                            act=ctx.action_type,
+                            target=str(payload.get("cid") or st["aweme_id"])[:64],
+                            dedupe_within_recent=True,
+                            uid=t_uid,
+                            sec_uid=t_sec,
+                            nickname=t_nick,
+                            db_path=ctx.db_path,
+                        )
+                        if prof is not None:
+                            payload["user_key"] = prof["user_key"]
+                except Exception:
+                    pass
         return payload, code
 
     wf = WriteWorkflowRunner(

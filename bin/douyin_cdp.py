@@ -34,6 +34,7 @@ from douyin_bot.runtime import (  # noqa: E402
     lock as _lock,
     network as _network,
     safety as _safety,
+    user_index as _user_index,
     workflow as _workflow,
 )
 
@@ -247,6 +248,27 @@ from douyin_bot.runtime.interact import (  # noqa: E402, F401
     scroll_to_comment_section,
     tag_element_by_js,
 )
+from douyin_bot.runtime.user_index import (  # noqa: E402, F401
+    MAX_AGENT_MEMO_CHARS,
+    MAX_LAST_INTERACTIONS,
+    MAX_PREV_NICKNAMES,
+    VALID_RELATIONS,
+    can_claim_whitelist_by_name,
+    forget_user,
+    format_user_ctx,
+    is_explicit_user_key,
+    list_users,
+    lookup_user,
+    lookup_user_ctx,
+    normalize_alias_name,
+    promote_whitelisted_user,
+    record_interaction,
+    resolve_chat_target,
+    resolve_whitelist_alias,
+    resolve_user,
+    set_memo,
+    upsert_user,
+)
 from douyin_bot.runtime.workflow import (  # noqa: E402, F401
     WriteWorkflowContext,
     WriteWorkflowRunner,
@@ -265,6 +287,7 @@ _OWNER_MODULES: Tuple[types.ModuleType, ...] = (
     _diag,
     _guards,
     _interact,
+    _user_index,
     _workflow,
 )
 

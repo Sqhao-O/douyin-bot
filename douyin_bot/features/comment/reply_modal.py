@@ -678,11 +678,14 @@ def scroll_and_find_comment_item(
             dom_idx = int(matched["dom_idx"])
             item_nonce = _tag_via_action(cdp, "tag_visible_comment_list", {"dom_idx": dom_idx})
             if item_nonce:
+                xm = matched.get("xhr_match") if isinstance(matched.get("xhr_match"), dict) else {}
                 return {
                     "found": True,
                     "target_comment": {
                         "cid": str(matched.get("cid") or ""),
-                        "author": str(matched.get("author") or ""),
+                        "author": str(matched.get("author") or xm.get("author") or ""),
+                        "author_uid": str(matched.get("author_uid") or xm.get("author_uid") or ""),
+                        "author_sec_uid": str(matched.get("author_sec_uid") or xm.get("author_sec_uid") or ""),
                         "text": str(matched.get("text") or "")[:200],
                         "is_nested": bool(matched.get("is_nested")),
                         "user_digged": matched.get("user_digged"),

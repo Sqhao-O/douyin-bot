@@ -14,6 +14,7 @@ from . import (
     lock,
     network,
     safety,
+    user_index,
     workflow,
 )
 from .cdp import (
@@ -221,6 +222,27 @@ from .safety import (
     stop_playback,
     translate_douyin_error,
 )
+from .user_index import (
+    MAX_AGENT_MEMO_CHARS,
+    MAX_LAST_INTERACTIONS,
+    MAX_PREV_NICKNAMES,
+    VALID_RELATIONS,
+    can_claim_whitelist_by_name,
+    forget_user,
+    format_user_ctx,
+    is_explicit_user_key,
+    list_users,
+    lookup_user,
+    lookup_user_ctx,
+    normalize_alias_name,
+    promote_whitelisted_user,
+    record_interaction,
+    resolve_chat_target,
+    resolve_user,
+    resolve_whitelist_alias,
+    set_memo,
+    upsert_user,
+)
 from .workflow import WriteWorkflowContext, WriteWorkflowRunner
 
 __all__ = [
@@ -235,6 +257,7 @@ __all__ = [
     "lock",
     "network",
     "safety",
+    "user_index",
     "workflow",
     "CDPClient",
     "CDPNetworkTap",

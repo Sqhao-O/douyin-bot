@@ -91,11 +91,15 @@ def _extract_notice_user(obj: Any) -> Dict[str, str]:
         short_id = str(obj.get("short_id") or "").strip()
         if short_id and short_id != "0":
             unique_id = short_id
-    return {
+    out: Dict[str, str] = {
         "nickname": str(obj.get("nickname") or "").strip()[:60],
         "sec_uid": str(obj.get("sec_uid") or "").strip(),
         "unique_id": unique_id,
     }
+    raw_uid = str(obj.get("uid") or "").strip()
+    if raw_uid and raw_uid != "0":
+        out["uid"] = raw_uid
+    return out
 
 
 def _extract_notice_schema_ids(schema_urls: List[Any]) -> Tuple[str, str]:

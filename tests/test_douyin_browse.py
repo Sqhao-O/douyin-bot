@@ -1256,7 +1256,8 @@ class TestDouyinBrowseWorkflows(unittest.TestCase):
                     })
 
         ns = argparse.Namespace(category="comment", limit=20, unread_only=True, no_park=False)
-        with mock.patch.object(dbrowse.cdpmod, "get_work_tab", return_value={"id": "W1", "url": "about:blank", "webSocketDebuggerUrl": "ws://mock"}), \
+        with tempfile.TemporaryDirectory() as td, \
+             mock.patch.object(dbrowse.cdpmod, "get_work_tab", return_value={"id": "W1", "url": "about:blank", "webSocketDebuggerUrl": "ws://mock"}), \
              mock.patch.object(dbrowse.cdpmod, "CDPClient", return_value=fake_cdp), \
              mock.patch.object(dbrowse.cdpmod, "check_safety", return_value={"captcha_detected": False, "login_expired": False, "unavailable": False, "url": fake_cdp.url}), \
              mock.patch.object(dbrowse.cdpmod, "park_work_and_refocus_chat", return_value={"parked": True}) as mock_park, \
@@ -1264,7 +1265,7 @@ class TestDouyinBrowseWorkflows(unittest.TestCase):
              mock.patch.object(dbrowse, "_trigger_notifications_panel", return_value={"found": True, "x": 1120.0, "y": 32.0}):
             # Header hydration check returns True immediately
             fake_cdp.eval_js = lambda expr, **kw: True
-            res, code = dbrowse.run_notifications(ns)
+            res, code = dbrowse.run_notifications(ns, db_path=Path(td) / "state.db")
 
         self.assertEqual(code, cdpmod.EXIT_OK)
         self.assertTrue(res["ok"])
@@ -2080,14 +2081,15 @@ class TestDouyinBrowseWorkflows(unittest.TestCase):
                     })
 
         ns = argparse.Namespace(category="all", limit=20, unread_only=False, no_park=False)
-        with mock.patch.object(dbrowse.cdpmod, "get_work_tab", return_value={"id": "W1", "url": "about:blank", "webSocketDebuggerUrl": "ws://mock"}), \
+        with tempfile.TemporaryDirectory() as td, \
+             mock.patch.object(dbrowse.cdpmod, "get_work_tab", return_value={"id": "W1", "url": "about:blank", "webSocketDebuggerUrl": "ws://mock"}), \
              mock.patch.object(dbrowse.cdpmod, "CDPClient", return_value=fake_cdp), \
              mock.patch.object(dbrowse.cdpmod, "check_safety", return_value={"captcha_detected": False, "login_expired": False, "unavailable": False, "url": fake_cdp.url}), \
              mock.patch.object(dbrowse.cdpmod, "park_work_and_refocus_chat", return_value={"parked": True}), \
              mock.patch.object(dbrowse, "MultiNetworkCapture", _FakeNotifOnlineNet), \
              mock.patch.object(dbrowse, "_trigger_notifications_panel", return_value={"found": True, "panel_opened": True, "attempts": 1}), \
              mock.patch.object(dbrowse.time, "sleep", return_value=None):
-            res, code = dbrowse.run_notifications(ns)
+            res, code = dbrowse.run_notifications(ns, db_path=Path(td) / "state.db")
 
         self.assertEqual(code, cdpmod.EXIT_OK)
         self.assertTrue(res["ok"])

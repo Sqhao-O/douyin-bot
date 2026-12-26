@@ -940,6 +940,8 @@ def search_recipient_in_popover(
     net: ShareNetworkCapture,
     query: str,
     timeout: float = 2.5,
+    *,
+    expected_uid: str = "",
 ) -> Dict[str, Any]:
     """Type --to into popover search input and wait for filtered rows to stabilize."""
     search_nonce = interact.make_target_nonce()
@@ -1004,7 +1006,7 @@ def search_recipient_in_popover(
             last_snap = snap
             if not snap.get("open"):
                 return {"ok": False, "error": "popover_closed_during_search", "snapshot": snap}
-            match_try = select_share_recipient_candidate(snap.get("rows") or [], query)
+            match_try = select_share_recipient_candidate(snap.get("rows") or [], query, expected_uid=expected_uid)
             if match_try.get("found"):
                 return {"ok": True, "snapshot": snap, "match": match_try}
             cur_names = [str(r.get("name") or "") for r in (snap.get("rows") or [])]
@@ -1016,7 +1018,7 @@ def search_recipient_in_popover(
                 last_names = cur_names
                 stable_ticks = 0
 
-        final_match = select_share_recipient_candidate(last_snap.get("rows") or [], query)
+        final_match = select_share_recipient_candidate(last_snap.get("rows") or [], query, expected_uid=expected_uid)
         return {"ok": True, "snapshot": last_snap, "match": final_match}
     finally:
         interact.clear_element_tag(cdp, search_nonce)

@@ -8,6 +8,7 @@ import time
 from typing import Any, Dict, List, Optional, Tuple
 
 from douyin_bot.js import call_js_asset
+from douyin_bot.runtime import user_index
 from .parsers_common import (
     NOTIFICATIONS_URL_RE,
     ListNetworkCapture,
@@ -175,7 +176,67 @@ def _read_notifications_dom_online_map(cdp: cdpmod.CDPClient) -> Dict[str, str]:
         return {}
 
 
-def run_notifications(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
+def _enrich_notifications_with_user_index(
+    items: List[Dict[str, Any]],
+    *,
+    db_path: Optional[Any] = None,
+) -> None:
+    """Admit interactive notice senders (like/comment/at/follow with strong IDs) and inline user_ctx."""
+    eligible: List[Tuple[Dict[str, Any], str, str, str, str, str, str]] = []
+    for it in items or ():
+        if not isinstance(it, dict):
+            continue
+        ntype = str(it.get("type") or "").strip().lower()
+        if ntype not in ("like", "comment", "at", "follow"):
+            continue
+        fu = it.get("from_user") if isinstance(it.get("from_user"), dict) else {}
+        uid = str(fu.get("uid") or "").strip()
+        sec_uid = str(fu.get("sec_uid") or "").strip()
+        if not (uid or sec_uid):
+            continue
+        nick = str(fu.get("nickname") or "").strip()
+        rel_lbl = str(it.get("relation_label") or "").strip()
+        if rel_lbl in ("朋友", "互相关注", "相互关注"):
+            rel = "mutual"
+        elif rel_lbl == "已关注":
+            rel = "following"
+        else:
+            rel = "known"
+        target_id = str(it.get("notice_id") or f"{it.get('aweme_id') or ''}:{it.get('cid') or ''}").strip(":")[:64]
+        eligible.append((it, ntype, target_id, uid, sec_uid, nick, rel))
+
+    # Pass 1: record oldest -> newest so the most recent 5 notices remain at the front of the ring buffer.
+    latest_by_id: Dict[int, str] = {}
+    latest_profiles: Dict[str, Dict[str, Any]] = {}
+    for it, ntype, target_id, uid, sec_uid, nick, rel in reversed(eligible):
+        try:
+            prof = user_index.record_interaction(
+                act=f"notice_{ntype}",
+                target=target_id,
+                dedupe_within_recent=True,
+                uid=uid,
+                sec_uid=sec_uid,
+                nickname=nick,
+                relation=rel,
+                db_path=db_path,
+            )
+            if prof is not None:
+                uk = prof["user_key"]
+                latest_by_id[id(it)] = uk
+                latest_profiles[uk] = prof
+        except Exception:
+            pass
+
+    # Pass 2: attach consistent post-batch user_ctx to every eligible item.
+    for it, *_rest in eligible:
+        uk = latest_by_id.get(id(it))
+        if uk and uk in latest_profiles:
+            ctx = user_index.format_user_ctx(latest_profiles[uk])
+            if ctx is not None:
+                it["user_ctx"] = ctx
+
+
+def run_notifications(args: argparse.Namespace, db_path: Optional[Any] = None) -> Tuple[Dict[str, Any], int]:
     t0 = time.time()
     category = str(getattr(args, "category", "all") or "all").strip().lower()
     if category not in ("all", "like", "comment", "at", "follow"):
@@ -315,6 +376,7 @@ def run_notifications(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
             source_used = "dom"
 
         items = extracted.get("items") or []
+        _enrich_notifications_with_user_index(items, db_path=db_path)
         return {
             "ok": True,
             "unread_count": int(extracted.get("unread_count") or 0),

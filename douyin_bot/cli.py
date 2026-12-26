@@ -39,7 +39,7 @@ from douyin_bot.features.chat import composer_ops as chat_composer  # noqa: E402
 from douyin_bot.features.chat import helpers as chat_helpers  # noqa: E402
 from douyin_bot.features.chat import inbox as chat_inbox  # noqa: E402
 from douyin_bot.runtime import cdp as cdp_rt  # noqa: E402
-from douyin_bot.runtime import config, db, guards, interact, ledger, lock, safety  # noqa: E402
+from douyin_bot.runtime import config, db, guards, interact, ledger, lock, safety, user_index  # noqa: E402
 from douyin_bot.runtime.io_contract import (  # noqa: E402
     EXIT_CAPTCHA_OR_AUTH,
     EXIT_FAILED_DEFINITE,
@@ -49,6 +49,7 @@ from douyin_bot.runtime.io_contract import (  # noqa: E402
     is_wrap_untrusted_enabled,
     maybe_prepare_json_output,
     sanitize_surrogates,
+    wrap_untrusted_payload,
     wrap_untrusted_text,
 )
 
@@ -699,6 +700,7 @@ def cmd_fsm(args: argparse.Namespace) -> None:
             raise RuntimeError("Provide chat name")
         with db_conn() as con:
             con.execute("INSERT OR IGNORE INTO allowed_chats(chat_name, note) VALUES(?, 'added')", (args.value,))
+        user_index.promote_whitelisted_user(args.value, db_path=STATE_DB)
         log_event("INFO", "allow_chat", args.value)
         out_json({"ok": True, "added_chat": args.value})
     elif args.action == "clear-cooldown":
@@ -758,6 +760,94 @@ def cmd_ledger(args: argparse.Namespace) -> None:
         out_json(res, code)
 
     out_json({"ok": False, "error": f"unknown_ledger_action:{action}"}, EXIT_INVALID_ARG)
+
+
+def cmd_user(args: argparse.Namespace) -> None:
+    """Pure-local zero-CDP O(1) user identity & interaction memory CLI (`get|memo|list|forget`)."""
+    wrap_enabled = bool(getattr(args, "wrap_untrusted", False) or is_wrap_untrusted_enabled())
+    action = str(getattr(args, "user_action", "") or "")
+
+    def _emit(payload: Dict[str, Any], code: int) -> None:
+        if wrap_enabled and not is_wrap_untrusted_enabled():
+            payload = wrap_untrusted_payload(sanitize_surrogates(payload))
+        out_json(payload, code)
+
+    if action == "get":
+        query = str(getattr(args, "query", "") or "").strip()
+        if not query:
+            _emit({"ok": False, "action": "get", "error": "empty_query"}, EXIT_INVALID_ARG)
+        res = user_index.resolve_user(query, db_path=STATE_DB)
+        if res.get("found") and isinstance(res.get("profile"), dict):
+            prof = res["profile"]
+            _emit(
+                {
+                    "ok": True,
+                    "action": "get",
+                    "matched_via": res.get("matched_via"),
+                    "user": prof,
+                    "user_ctx": user_index.format_user_ctx(prof),
+                },
+                EXIT_OK,
+            )
+        if res.get("ambiguous"):
+            _emit(
+                {
+                    "ok": False,
+                    "action": "get",
+                    "error": "ambiguous_user",
+                    "query": query,
+                    "candidates": [user_index.format_user_ctx(c) for c in (res.get("candidates") or [])],
+                },
+                EXIT_FAILED_DEFINITE,
+            )
+        _emit({"ok": False, "action": "get", "error": "user_not_found", "query": query}, EXIT_FAILED_DEFINITE)
+
+    if action == "memo":
+        query = str(getattr(args, "query", "") or "").strip()
+        clear_flag = bool(getattr(args, "clear", False))
+        raw_text = getattr(args, "text", None)
+        if not query:
+            _emit({"ok": False, "action": "memo", "error": "empty_query"}, EXIT_INVALID_ARG)
+        if not clear_flag and raw_text is None:
+            _emit({"ok": False, "action": "memo", "error": "missing_memo_text"}, EXIT_INVALID_ARG)
+        memo_val = "" if clear_flag else str(raw_text)
+        res = user_index.set_memo(query, memo_val, db_path=STATE_DB)
+        if res.get("ok"):
+            res["user_ctx"] = user_index.format_user_ctx(res.get("user"))
+            _emit(res, EXIT_OK)
+        err = str(res.get("error") or "")
+        code = EXIT_INVALID_ARG if err.startswith("memo_too_long:") else EXIT_FAILED_DEFINITE
+        _emit(res, code)
+
+    if action == "list":
+        raw_limit = int(getattr(args, "limit", 50))
+        if raw_limit < 1:
+            _emit({"ok": False, "action": "list", "error": f"invalid_limit:{raw_limit}"}, EXIT_INVALID_ARG)
+        rel = str(getattr(args, "relation", "") or "").strip().lower()
+        if rel and rel not in user_index.VALID_RELATIONS:
+            _emit({"ok": False, "action": "list", "error": f"invalid_relation:{rel}"}, EXIT_INVALID_ARG)
+        eff_limit = max(1, min(200, raw_limit))
+        rows = user_index.list_users(relation=rel, limit=eff_limit, db_path=STATE_DB)
+        _emit(
+            {
+                "ok": True,
+                "action": "list",
+                "relation": rel or "all",
+                "limit": eff_limit,
+                "count": len(rows),
+                "users": rows,
+            },
+            EXIT_OK,
+        )
+
+    if action == "forget":
+        query = str(getattr(args, "query", "") or "").strip()
+        if not query:
+            _emit({"ok": False, "action": "forget", "error": "empty_query"}, EXIT_INVALID_ARG)
+        res = user_index.forget_user(query, db_path=STATE_DB)
+        _emit(res, EXIT_OK if res.get("ok") else EXIT_FAILED_DEFINITE)
+
+    _emit({"ok": False, "error": f"unknown_user_action:{action}"}, EXIT_INVALID_ARG)
 
 
 # ---------------------------------------------------------------------------
@@ -972,6 +1062,32 @@ def build_parser() -> argparse.ArgumentParser:
     p_ledger_resolve.add_argument("--wrap-untrusted", action="store_true", default=argparse.SUPPRESS, help="包裹不可信 detail 文本")
     p_ledger_resolve.set_defaults(fn=cmd_ledger)
 
+    p_user = sub.add_parser("user", help="本地 O(1) 用户身份与互动记忆索引管理（get|memo|list|forget；纯本地零 CDP 零互斥锁）")
+    user_sub = p_user.add_subparsers(dest="user_action", required=True)
+
+    p_user_get = user_sub.add_parser("get", help="按 @user_key / uid / sec_uid / conv_id / 当前或曾用昵称 O(1) 点查用户档案")
+    p_user_get.add_argument("query", help="查询键（@u:10000002 / uid / sec_uid / conv_id / 昵称或曾用昵称）")
+    p_user_get.add_argument("--wrap-untrusted", action="store_true", default=argparse.SUPPRESS, help="包裹不可信外部昵称与曾用昵称（保留 agent_memo 隔离）")
+    p_user_get.set_defaults(fn=cmd_user)
+
+    p_user_memo = user_sub.add_parser("memo", help="为已建档用户写入一句极简速记（<=120 字，或 --clear 清空）")
+    p_user_memo.add_argument("query", help="目标用户查询键（@user_key / uid / sec_uid / 唯一昵称）")
+    p_user_memo.add_argument("text", nargs="?", default=None, help="速记文本（<=120 字；传 --clear 时可省略）")
+    p_user_memo.add_argument("--clear", action="store_true", default=False, help="清空该用户的 agent_memo")
+    p_user_memo.add_argument("--wrap-untrusted", action="store_true", default=argparse.SUPPRESS, help="包裹不可信外部昵称与曾用昵称")
+    p_user_memo.set_defaults(fn=cmd_user)
+
+    p_user_list = user_sub.add_parser("list", help="列出本地已建档用户与群聊记忆摘要")
+    p_user_list.add_argument("--relation", default="", help="按关系筛选（whitelist|mutual|friend|following|known|group）")
+    p_user_list.add_argument("--limit", type=int, default=50, help="最多返回条数（默认 50，上限 200）")
+    p_user_list.add_argument("--wrap-untrusted", action="store_true", default=argparse.SUPPRESS, help="包裹不可信外部昵称与曾用昵称")
+    p_user_list.set_defaults(fn=cmd_user)
+
+    p_user_forget = user_sub.add_parser("forget", help="彻底删除指定用户的正排档案与全部别名索引")
+    p_user_forget.add_argument("query", help="目标用户查询键（@user_key / uid / sec_uid / 唯一昵称）")
+    p_user_forget.add_argument("--wrap-untrusted", action="store_true", default=argparse.SUPPRESS, help="包裹不可信外部昵称")
+    p_user_forget.set_defaults(fn=cmd_user)
+
     # Support --no-lock / --lock-wait / --lock-timeout both before and after any subcommand
     # without subparser defaults shadowing top-level flags.
     def _add_lock_flags(sp: argparse.ArgumentParser) -> None:
@@ -996,11 +1112,11 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-_LOCK_EXEMPT_COMMANDS = frozenset({"fsm", "ledger"})
+_LOCK_EXEMPT_COMMANDS = frozenset({"fsm", "ledger", "user"})
 
 
 def _command_requires_lock(args: argparse.Namespace) -> bool:
-    """Return False only for pure-local zero-CDP commands (fsm, ledger, account reset)."""
+    """Return False only for pure-local zero-CDP commands (fsm, ledger, user, account reset)."""
     cmd = str(getattr(args, "cmd", "") or "")
     if cmd in _LOCK_EXEMPT_COMMANDS:
         return False

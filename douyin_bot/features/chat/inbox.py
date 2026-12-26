@@ -18,7 +18,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 from douyin_bot.adapters.douyin import selectors
 from douyin_bot.runtime import cdp as cdp_rt
-from douyin_bot.runtime import config, db, diag, interact, safety
+from douyin_bot.runtime import config, db, diag, guards, interact, safety, user_index
 from douyin_bot.runtime.io_contract import EXIT_CAPTCHA_OR_AUTH
 from douyin_bot.runtime.network import CDPNetworkTap
 from .helpers import (
@@ -237,6 +237,23 @@ def _find_visible_conversation_point(
     return None
 
 
+def _extract_probe_identity_fields(st: Dict[str, Any]) -> Dict[str, Any]:
+    out: Dict[str, Any] = {}
+    for src_k, dst_k in (
+        ("active_conv_short_id", "conv_short_id"),
+        ("active_to_user_id", "to_user_id"),
+        ("active_to_sec_uid", "to_sec_uid"),
+    ):
+        val = str(st.get(src_k) or "").strip()
+        if val:
+            out[dst_k] = val
+    if st.get("active_is_group") is not None:
+        out["is_group"] = bool(st.get("active_is_group"))
+    if st.get("active_is_stranger") is True:
+        out["is_stranger"] = True
+    return out
+
+
 def _click_and_wait_conversation_open(
     cdp: Any,
     pt: Dict[str, Any],
@@ -271,6 +288,7 @@ def _click_and_wait_conversation_open(
                 "active_conversation_name": cur_st.get("active_conversation_name") or "",
                 "conversation_id": cur_st.get("active_conversation_id") or expected_conv_id or "",
                 "verified_by": reason,
+                **_extract_probe_identity_fields(cur_st),
             }
         last_reason = reason
 
@@ -470,6 +488,7 @@ def ensure_conversation_open(
                 "active_conversation_name": str(probe_open.get("active_conversation_name") or "").strip(),
                 "conversation_id": str(probe_open.get("active_conversation_id") or want_conv_id or "").strip(),
                 "verified_by": verified_by,
+                **_extract_probe_identity_fields(probe_open),
             }
 
     # Self-heal sticky search mode so left conversation list is visible again
@@ -646,11 +665,53 @@ def run_check_inbox(
         if not isinstance(dom_info, dict):
             dom_info = {"header_badges": [], "conversations": []}
 
+        allowed_list = guards.list_allowed_chats(db_path=db_path)
+
         norm_convs = []
         for raw_c in (dom_info.get("conversations") or []):
             nc = normalize_inbox_conversation(raw_c)
-            if nc:
-                norm_convs.append(nc)
+            if not nc:
+                continue
+            try:
+                is_group = bool(raw_c.get("is_group"))
+                is_stranger = bool(raw_c.get("is_stranger"))
+                cid = str(raw_c.get("conversation_id") or "").strip()
+                csid = str(raw_c.get("conv_short_id") or "").strip()
+                to_uid = str(raw_c.get("to_user_id") or "").strip()
+                to_sec = str(raw_c.get("to_sec_uid") or "").strip()
+                cname = nc["name"]
+                existing_prof = user_index.lookup_user(
+                    uid=to_uid, sec_uid=to_sec, conv_id=cid, conv_short_id=csid, db_path=db_path
+                )
+                is_wl = user_index.can_claim_whitelist_by_name(
+                    cname,
+                    existing_prof=existing_prof,
+                    is_group=is_group,
+                    is_stranger=is_stranger,
+                    allowed_names=allowed_list,
+                    db_path=db_path,
+                )
+                admitted = (not is_group and not is_stranger) or is_wl
+                prof = None
+                if admitted and any((to_uid, to_sec, cid, csid)):
+                    prof = user_index.upsert_user(
+                        uid=to_uid,
+                        sec_uid=to_sec,
+                        conv_id=cid,
+                        conv_short_id=csid,
+                        nickname=cname,
+                        is_group=is_group,
+                        relation=("group" if is_group else ("whitelist" if is_wl else "known")),
+                        db_path=db_path,
+                    )
+                elif existing_prof is not None:
+                    prof = existing_prof
+                ctx = user_index.format_user_ctx(prof)
+                if ctx is not None:
+                    nc["user_ctx"] = ctx
+            except Exception:
+                pass
+            norm_convs.append(nc)
 
         if park_after and hasattr(cdp, "pause_media"):
             cdp.pause_media()
