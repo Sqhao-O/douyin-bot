@@ -9,6 +9,24 @@ from .actions import (
     run_read_chat,
     send_chat_message,
 )
+from .im_sender import (
+    VOICE_SEND_GATE_ENV,
+    is_voice_send_enabled,
+    probe_conversation_context,
+    send_raw_chat_message,
+)
+from .im_upload import (
+    DEFAULT_MAX_UPLOAD_BYTES,
+    STS_REFRESH_MARGIN_SEC,
+    MediaUploader,
+    STSCache,
+    STSCredentials,
+    UploadError,
+    compute_crc32_hex,
+    compute_md5_hex,
+    sign_aws4_request,
+    validate_upload_file_path,
+)
 from .composer_ops import (
     clear_chat_composer,
     clear_quote_bar,
@@ -124,4 +142,18 @@ __all__ = [
     "run_chat_react",
     "run_chat_recall",
     "run_dm_user",
+    "VOICE_SEND_GATE_ENV",
+    "is_voice_send_enabled",
+    "probe_conversation_context",
+    "send_raw_chat_message",
+    "DEFAULT_MAX_UPLOAD_BYTES",
+    "STS_REFRESH_MARGIN_SEC",
+    "MediaUploader",
+    "STSCache",
+    "STSCredentials",
+    "UploadError",
+    "compute_crc32_hex",
+    "compute_md5_hex",
+    "sign_aws4_request",
+    "validate_upload_file_path",
 ]

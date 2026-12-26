@@ -80,7 +80,17 @@ WRITE_FUSE_BUCKETS: Dict[str, Dict[str, Any]] = {
         "default_limit": 60,
         "window_sec": 3600,
         "window_label": "1h",
-        "actions": ("chat", "chat_send", "chat_react", "chat_recall", "share_note"),
+        "actions": (
+            "chat",
+            "chat_send",
+            "chat_send_raw",
+            "chat_send_file",
+            "chat_send_emoji",
+            "chat_send_voice",
+            "chat_react",
+            "chat_recall",
+            "share_note",
+        ),
     },
 }
 

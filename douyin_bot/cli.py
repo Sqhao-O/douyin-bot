@@ -34,7 +34,8 @@ import douyin_react  # noqa: E402
 import douyin_read  # noqa: E402
 import douyin_share  # noqa: E402
 from douyin_bot.features.canary import runner as canary_runner  # noqa: E402
-from douyin_bot.features.chat import actions as chat_actions  # noqa: E402
+from douyin_bot.features.chat import actions as chat_actions
+from douyin_bot.features.chat import im_sender as chat_im_sender  # noqa: E402
 from douyin_bot.features.chat import composer_ops as chat_composer  # noqa: E402
 from douyin_bot.features.chat import helpers as chat_helpers  # noqa: E402
 from douyin_bot.features.chat import inbox as chat_inbox  # noqa: E402
@@ -541,6 +542,25 @@ def cmd_reply(args: argparse.Namespace) -> None:
     out_json(payload, code)
 
 
+def cmd_say_raw(args: argparse.Namespace) -> None:
+    raw_content = getattr(args, "content_json", "") or ""
+    payload, code = chat_im_sender.send_raw_chat_message(
+        args.chat,
+        message_type=int(args.message_type),
+        content_obj=raw_content,
+        send=bool(getattr(args, "send", False)),
+        task_id=(getattr(args, "task_id", None) or "").strip() or None,
+        audit_retry=bool(getattr(args, "audit_retry", False)),
+        max_attempts=int(getattr(args, "max_attempts", 2) or 2),
+        db_path=STATE_DB,
+        send_env_file=SEND_ENV_FILE,
+        connect_chat_fn=connect_chat_hydrated,
+        health_check_fn=check_page_health,
+        ensure_open_fn=douyin_chat.ensure_conversation_open,
+    )
+    out_json(payload, code)
+
+
 def cmd_chat_react(args: argparse.Namespace) -> None:
     payload, code = chat_actions.run_chat_react(
         args.chat,
@@ -997,6 +1017,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_say.add_argument("--audit-retry", action="store_true", default=False, help="对 SENDING/UNKNOWN_NEED_AUDIT 执行只读审计后释放重试")
     p_say.add_argument("--max-attempts", type=int, default=2, help="账本最大尝试次数（默认 2）")
     p_say.set_defaults(fn=cmd_reply, send=True)
+
+    p_say_raw = sub.add_parser(
+        "say-raw",
+        help="受控原生 cmd 100 消息发送原语（强制白名单+Schema校验+5态账本，默认 dry-run，--send 执行）",
+    )
+    p_say_raw.add_argument("chat", help="目标会话名称或 @user_key")
+    p_say_raw.add_argument("--message-type", type=int, required=True, help="白名单内原生消息类型（5/7/17/27/150）")
+    p_say_raw.add_argument("--content-json", required=True, help="结构化消息内容 JSON 字符串")
+    p_say_raw.add_argument("--task-id", default="", help="可选 5 态账本幂等键（确定性映射 client_message_id）")
+    p_say_raw.add_argument("--audit-retry", action="store_true", default=False, help="对 SENDING/UNKNOWN_NEED_AUDIT 先只读回读审计再释放重试")
+    p_say_raw.add_argument("--max-attempts", type=int, default=2, help="账本最大尝试次数（默认 2）")
+    p_say_raw.add_argument("--send", action="store_true", default=False, help="真实派发 cmd 100（仍受 send.env 与白名单门禁保护）")
+    p_say_raw.set_defaults(fn=cmd_say_raw)
 
     p_creact = sub.add_parser("chat-react", help="对私聊/群聊中单条消息进行表情回应（右键气泡，支持 --task-id 5 态幂等，默认 dry-run，--send 执行）")
     p_creact.add_argument("chat", help="会话名称")
