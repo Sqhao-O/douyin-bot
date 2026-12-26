@@ -1072,7 +1072,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="受控原生 cmd 100 消息发送原语（强制白名单+Schema校验+5态账本，默认 dry-run，--send 执行）",
     )
     p_say_raw.add_argument("chat", help="目标会话名称或 @user_key")
-    p_say_raw.add_argument("--message-type", type=int, required=True, help="白名单内原生消息类型（5/7/17/27/150）")
+    p_say_raw.add_argument("--message-type", type=int, required=True, help="白名单内原生消息类型（5/7/27/150）")
     p_say_raw.add_argument("--content-json", required=True, help="结构化消息内容 JSON 字符串")
     p_say_raw.add_argument("--task-id", default="", help="可选 5 态账本幂等键（确定性映射 client_message_id）")
     p_say_raw.add_argument("--audit-retry", action="store_true", default=False, help="对 SENDING/UNKNOWN_NEED_AUDIT 先只读回读审计再释放重试")

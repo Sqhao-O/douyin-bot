@@ -39,6 +39,7 @@ MSG_TYPE_STORY_OBJECT = 150
 # High-risk / forbidden message types that MUST ALWAYS be rejected by say-raw
 FORBIDDEN_MESSAGE_TYPES: Dict[int, str] = {
     1: "system_message_forbidden",
+    17: "web_pc_voice_shadow_filtered_10502",  # Live canary #42: Refer.PC type=17 hits callback 10502 + s:visible ghost msg
     28: "coupon_red_packet_forbidden",
     502: "location_share_forbidden",
     507: "voip_chatroom_invite_forbidden",
@@ -57,9 +58,8 @@ FORBIDDEN_MESSAGE_TYPES: Dict[int, str] = {
 
 # Controlled allowlist for say-raw (every allowed type requires a dedicated Schema validator)
 ALLOWED_RAW_MESSAGE_TYPES = frozenset({
-    MSG_TYPE_BIG_EMOJI,     # 5  (custom/interactive/store emoji)
+    MSG_TYPE_BIG_EMOJI,     # 5  (custom/trending/interactive emoji)
     MSG_TYPE_TEXT,          # 7  (plain text)
-    MSG_TYPE_VOICE,         # 17 (experimental native voice — additionally feature-gated!)
     MSG_TYPE_STORY_PICTURE, # 27 (encrypted image / GIF aweType=2702|2703)
     MSG_TYPE_STORY_OBJECT,  # 150 (native file aweType=15001)
 })
@@ -339,6 +339,39 @@ def encode_im_send_request(
     return b"".join(parts)
 
 
+def parse_send_check_message(check_message: str) -> Dict[str, Any]:
+    """
+    Parse Douyin `SendMessageResponseBody.check_message` JSON payload.
+    Live canary verified that shadow-filtered / sender-only ghost messages return outer
+    `status_code=0`, `send_status=0`, `check_code=0` while embedding JSON
+    `{"status_code": 10502, "raw_check_code": 1, ...}` in `check_message`.
+    """
+    raw = str(check_message or "").strip()
+    if not raw:
+        return {"rejected": False, "status_code": None, "raw_check_code": None, "tips": ""}
+    if not raw.startswith("{"):
+        return {"rejected": False, "status_code": None, "raw_check_code": None, "tips": raw[:160]}
+    try:
+        obj = json.loads(raw)
+    except Exception:
+        # Handle truncated check_message JSON safely via regex fallback
+        m_sc = re.search(r'"status_code"\s*:\s*(-?\d+)', raw)
+        m_rc = re.search(r'"raw_check_code"\s*:\s*(-?\d+)', raw)
+        sc = int(m_sc.group(1)) if m_sc else None
+        rc = int(m_rc.group(1)) if m_rc else None
+        rejected = bool((sc is not None and sc != 0) or (rc is not None and rc != 0))
+        return {"rejected": rejected, "status_code": sc, "raw_check_code": rc, "tips": ""}
+    if not isinstance(obj, dict):
+        return {"rejected": False, "status_code": None, "raw_check_code": None, "tips": ""}
+    raw_sc = obj.get("status_code")
+    raw_rc = obj.get("raw_check_code")
+    sc = int(raw_sc) if isinstance(raw_sc, int) and not isinstance(raw_sc, bool) else None
+    rc = int(raw_rc) if isinstance(raw_rc, int) and not isinstance(raw_rc, bool) else None
+    tips = str(obj.get("tips") or "").strip()[:160]
+    rejected = bool((sc is not None and sc != 0) or (rc is not None and rc != 0))
+    return {"rejected": rejected, "status_code": sc, "raw_check_code": rc, "tips": tips}
+
+
 def decode_send_message_response_body(raw: bytes) -> Dict[str, Any]:
     """Decode `im_proto.SendMessageResponseBody` (field 100 of ResponseBody)."""
     out: Dict[str, Any] = {
@@ -357,7 +390,7 @@ def decode_send_message_response_body(raw: bytes) -> Dict[str, Any]:
             sid = _to_signed_int64(val)
             out["server_message_id"] = str(sid) if sid > 0 else ""
         elif fnum == 2 and wtype == 2:
-            out["extra_info"] = val.decode("utf-8", errors="replace")[:200]
+            out["extra_info"] = val.decode("utf-8", errors="replace")[:400]
         elif fnum == 3 and wtype == 0:
             out["status"] = _to_signed_int32(val)
         elif fnum == 4 and wtype == 2:
@@ -365,13 +398,14 @@ def decode_send_message_response_body(raw: bytes) -> Dict[str, Any]:
         elif fnum == 5 and wtype == 0:
             out["check_code"] = _to_signed_int64(val)
         elif fnum == 6 and wtype == 2:
-            out["check_message"] = val.decode("utf-8", errors="replace")[:200]
+            out["check_message"] = val.decode("utf-8", errors="replace")[:1000]
         elif fnum == 7 and wtype == 2:
             out["filtered_content"] = val.decode("utf-8", errors="replace")[:200]
         elif fnum == 8 and wtype == 0:
             out["is_async_send"] = bool(val)
         elif fnum == 9 and wtype == 2:
             out["has_new_ticket"] = bool(val)
+    out["check_message_parsed"] = parse_send_check_message(out["check_message"])
     return out
 
 
@@ -432,10 +466,16 @@ def decode_im_response(raw: bytes) -> Dict[str, Any]:
 
     send_body = out.get("send_message_body")
     outer_ok = out.get("status_code") == 0
+    check_parsed = (
+        send_body.get("check_message_parsed")
+        if isinstance(send_body, dict) and isinstance(send_body.get("check_message_parsed"), dict)
+        else {}
+    )
     inner_ok = (
         isinstance(send_body, dict)
         and (send_body.get("status") in (0, None))
         and (send_body.get("check_code") in (0, None))
+        and not bool(check_parsed.get("rejected"))
         and bool(send_body.get("server_message_id"))
     )
     out["ok"] = bool(outer_ok and (inner_ok if out.get("cmd") == IM_CMD_SEND_MESSAGE else True))
@@ -512,8 +552,6 @@ def _has_forbidden_content_key(obj: Any, depth: int = 0) -> Optional[str]:
 def validate_raw_message_payload(
     message_type: Any,
     content_obj: Any,
-    *,
-    allow_experimental_voice: bool = False,
 ) -> Dict[str, Any]:
     """
     Validate `(message_type, content_obj)` against the strict allowlist, explicit high-risk denylist,
@@ -590,39 +628,6 @@ def validate_raw_message_payload(
         if not isinstance(content_obj.get("format", ""), str):
             return {"ok": False, "error": "schema_invalid_file:invalid_format", "detail": "type=150 'format' must be a string."}
         return {"ok": True, "message_type": mtype, "kind": "file", "content": content_obj}
-
-    if mtype == MSG_TYPE_VOICE:
-        if not allow_experimental_voice:
-            return {
-                "ok": False,
-                "error": "voice_send_gate_disabled",
-                "detail": "Experimental voice send (type=17) is gated off by default; set DOUYIN_BOT_ENABLE_VOICE_SEND=1 or pass explicit gate after canary verification.",
-            }
-        if "skey" in content_obj and content_obj.get("skey"):
-            return {"ok": False, "error": "schema_invalid_voice:unexpected_skey", "detail": "type=17 plain voice must not carry skey."}
-        if "aweType" in content_obj and content_obj.get("aweType") is not None:
-            return {"ok": False, "error": "schema_invalid_voice:unexpected_aweType", "detail": "type=17 plain voice must not carry aweType."}
-        ru = content_obj.get("resource_url")
-        if not isinstance(ru, dict) or not isinstance(ru.get("uri"), str) or not ru["uri"].strip():
-            return {"ok": False, "error": "schema_invalid_voice:missing_resource_url_uri", "detail": "type=17 requires resource_url.uri."}
-        if "url_list" in ru and not isinstance(ru["url_list"], list):
-            return {"ok": False, "error": "schema_invalid_voice:invalid_url_list", "detail": "type=17 resource_url.url_list must be a list."}
-        dur = content_obj.get("duration")
-        if isinstance(dur, bool) or not isinstance(dur, int) or dur <= 0 or dur > 120_000:
-            return {"ok": False, "error": "schema_invalid_voice:invalid_duration_ms", "detail": "type=17 requires positive integer duration in ms (<=120000)."}
-        md5_val = content_obj.get("md5")
-        if not isinstance(md5_val, str) or not _HEX32_RE.fullmatch(md5_val.strip()):
-            return {"ok": False, "error": "schema_invalid_voice:invalid_md5", "detail": "type=17 requires 32-hex 'md5'."}
-        wave = content_obj.get("voice_wave")
-        if (
-            not isinstance(wave, list)
-            or not (1 <= len(wave) <= 16)
-            or any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v)) or float(v) < 0.0 for v in wave)
-        ):
-            return {"ok": False, "error": "schema_invalid_voice:invalid_voice_wave", "detail": "type=17 requires voice_wave list of 1..16 non-negative finite floats."}
-        if not isinstance(content_obj.get("ai_audio_text", ""), str):
-            return {"ok": False, "error": "schema_invalid_voice:invalid_ai_audio_text", "detail": "type=17 ai_audio_text must be a string."}
-        return {"ok": True, "message_type": mtype, "kind": "voice", "content": content_obj}
 
     if mtype == MSG_TYPE_BIG_EMOJI:
         awe = content_obj.get("aweType")
@@ -703,6 +708,7 @@ __all__ = [
     "encode_referenced_message_info",
     "encode_send_message_request_body",
     "encode_im_send_request",
+    "parse_send_check_message",
     "decode_send_message_response_body",
     "decode_im_response",
     "derive_client_message_id",

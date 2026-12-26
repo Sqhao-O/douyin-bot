@@ -255,6 +255,13 @@
         }
         return base;
       };
+      const sendRespStatus = ext && safeGet(ext, "s:send_response_status") !== undefined ? String(safeGet(ext, "s:send_response_status")) : null;
+      const sendRespCheckCode = ext && safeGet(ext, "s:send_response_check_code") !== undefined ? String(safeGet(ext, "s:send_response_check_code")) : null;
+      const sendRespCheckMsg = ext ? safeStr(safeGet(ext, "s:send_response_check_msg"), 160) : null;
+      const imCallbackStatusCode = ext && safeGet(ext, "im_callback_status_code") !== undefined ? String(safeGet(ext, "im_callback_status_code")) : null;
+      const visibleCode = ext && safeGet(ext, "visible_code") !== undefined ? String(safeGet(ext, "visible_code")) : "";
+      const selfVisibleExt = ext ? safeStr(safeGet(ext, "s:visible"), 64) : "";
+      const isSelfVisibleOnly = Boolean(visibleCode === "1" || selfVisibleExt);
       foundMsg = {
         server_id: serverId,
         client_id: clientId,
@@ -267,11 +274,13 @@
         created_at: toTimestampMs(safeGet(m, "createdAt")) || toTimestampMs(safeGet(m, "createTime")) || toTimestampMs(ext ? safeGet(ext, "s:server_message_create_time") : null),
         flight_status: typeof flightStatus === "number" ? flightStatus : null,
         server_status: typeof serverStatus === "number" ? serverStatus : null,
-        is_delivered: flightStatus === 4,
+        is_delivered: flightStatus === 4 && !isSelfVisibleOnly,
         is_recalled: Boolean(safeGet(m, "isRecalled")),
-        send_response_status: ext && safeGet(ext, "s:send_response_status") !== undefined ? String(safeGet(ext, "s:send_response_status")) : null,
-        send_response_check_code: ext && safeGet(ext, "s:send_response_check_code") !== undefined ? String(safeGet(ext, "s:send_response_check_code")) : null,
-        send_response_check_msg: ext ? safeStr(safeGet(ext, "s:send_response_check_msg"), 160) : null,
+        is_self_visible_only: isSelfVisibleOnly,
+        im_callback_status_code: imCallbackStatusCode,
+        send_response_status: sendRespStatus,
+        send_response_check_code: sendRespCheckCode,
+        send_response_check_msg: sendRespCheckMsg,
         is_group: convIsGroup !== null ? convIsGroup : (safeGet(m, "conversationBizType") === 2 || safeGet(m, "conversationType") === 2),
         parsed_content: buildParsedSummary(parsed, typeof msgType === "number" ? msgType : null),
         depth: d
@@ -1259,9 +1268,12 @@
     else if (hasImgBubble && !fiberText && !rawTextDom) kind = "image";
     else if (!rawTextDom && !fiberText) kind = "other";
 
+    const isSelfVisibleOnly = Boolean(fiber && fiber.is_self_visible_only);
+    const imCallbackCode = fiber ? fiber.im_callback_status_code : null;
+    const hasCallbackReject = Boolean(imCallbackCode !== null && imCallbackCode !== "" && imCallbackCode !== "0");
     const msgId = (fiber && (fiber.server_id || fiber.client_id)) || "";
     const delivered = Boolean(
-      !hasFailedIcon && !isSending && (
+      !hasFailedIcon && !isSending && !isSelfVisibleOnly && !hasCallbackReject && (
         (fiber && fiber.is_delivered) ||
         (fiber && Boolean(fiber.server_id)) ||
         hasSendedBadge
@@ -1301,6 +1313,8 @@
       server_status: fiber ? fiber.server_status : null,
       is_delivered: delivered,
       is_recalled: Boolean(fiber && fiber.is_recalled),
+      is_self_visible_only: isSelfVisibleOnly,
+      im_callback_status_code: imCallbackCode,
       is_sending: isSending,
       has_failed_icon: hasFailedIcon,
       send_response_status: fiber ? fiber.send_response_status : null,

@@ -24,8 +24,6 @@ from .im_file import (
     run_say_file,
 )
 from .im_sender import (
-    VOICE_SEND_GATE_ENV,
-    is_voice_send_enabled,
     probe_conversation_context,
     send_raw_chat_message,
 )
@@ -166,8 +164,6 @@ __all__ = [
     "validate_local_gif",
     "build_file_type150_content",
     "run_say_file",
-    "VOICE_SEND_GATE_ENV",
-    "is_voice_send_enabled",
     "probe_conversation_context",
     "send_raw_chat_message",
     "DEFAULT_MAX_UPLOAD_BYTES",

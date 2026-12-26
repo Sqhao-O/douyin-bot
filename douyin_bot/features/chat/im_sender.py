@@ -50,27 +50,6 @@ from .im_upload import HttpRequestFn, default_http_request, extract_cookie_heade
 from .inbox import ensure_conversation_open
 from .messages import collect_chat_messages
 
-VOICE_SEND_GATE_ENV = "DOUYIN_BOT_ENABLE_VOICE_SEND"
-
-
-def is_voice_send_enabled(send_env_file: Optional[Union[Path, str]] = None) -> bool:
-    """Check whether experimental native voice sending (type=17) is explicitly enabled."""
-    if (os.environ.get(VOICE_SEND_GATE_ENV) or "").strip() == "1":
-        return True
-    env_path = Path(send_env_file) if send_env_file is not None else config.SEND_ENV_FILE
-    try:
-        if env_path.is_file():
-            for raw_ln in env_path.read_text(encoding="utf-8").splitlines():
-                ln = raw_ln.strip()
-                if not ln or ln.startswith("#") or "=" not in ln:
-                    continue
-                k, v = ln.split("=", 1)
-                if k.strip() == VOICE_SEND_GATE_ENV and v.strip().strip('"').strip("'") == "1":
-                    return True
-    except OSError:
-        pass
-    return False
-
 
 def probe_conversation_context(cdp: Any, conversation_id: str = "") -> Dict[str, Any]:
     """Read open conversation's `conv_id`, `short_id`, `conv_type`, `inbox_type`, and `ticket` (in-memory only)."""
@@ -214,7 +193,6 @@ def send_raw_chat_message(
     max_attempts: int = 2,
     action_type: str = "chat_send_raw",
     fuse_action_type: str = "chat_send",
-    allow_experimental_voice: Optional[bool] = None,
     verify_timeout: float = 4.0,
     prepare_content_fn: Optional[Callable[[WriteWorkflowContext, Dict[str, Any]], Dict[str, Any]]] = None,
     cdp: Optional[Any] = None,
@@ -227,24 +205,14 @@ def send_raw_chat_message(
 ) -> Tuple[Dict[str, Any], int]:
     """
     Controlled native `cmd 100` IM message sender (`say-raw`) and shared write primitive for
-    `say-file` (type=150), `say-emoji` (type=5/27), and `say-voice` (type=17).
+    `say-file` (type=150) and `say-emoji` (type=5/27).
 
     `prepare_content_fn` (optional) is invoked ONLY after all pre-browser gates pass and ONLY
     when `dry_run=False` (e.g. to perform media upload right before `cmd 100` dispatch).
     """
-    eff_voice_gate = (
-        bool(allow_experimental_voice)
-        if allow_experimental_voice is not None
-        else is_voice_send_enabled(send_env_file=send_env_file)
-    )
-
     # 1. Fail-fast static allowlist + Schema validation BEFORE touching browser or network
     if prepare_content_fn is None or content_obj is not None:
-        v = im_proto.validate_raw_message_payload(
-            message_type,
-            content_obj,
-            allow_experimental_voice=eff_voice_gate,
-        )
+        v = im_proto.validate_raw_message_payload(message_type, content_obj)
         if not v.get("ok"):
             return {
                 "ok": False,
@@ -257,7 +225,6 @@ def send_raw_chat_message(
         validated_content: Dict[str, Any] = v["content"]
         msg_kind = str(v.get("kind") or "raw")
     else:
-        # Still enforce allowlist/denylist/voice gate upfront even when content is produced after upload
         if isinstance(message_type, bool) or message_type is None:
             return {"ok": False, "sent": False, "tab_role": "chat", "error": "invalid_message_type"}, EXIT_INVALID_ARG
         mtype_chk = int(message_type)
@@ -275,13 +242,6 @@ def send_raw_chat_message(
                 "sent": False,
                 "tab_role": "chat",
                 "error": f"message_type_not_whitelisted:{mtype_chk}",
-            }, EXIT_INVALID_ARG
-        if mtype_chk == im_proto.MSG_TYPE_VOICE and not eff_voice_gate:
-            return {
-                "ok": False,
-                "sent": False,
-                "tab_role": "chat",
-                "error": "voice_send_gate_disabled",
             }, EXIT_INVALID_ARG
         validated_content = {}
         msg_kind = "raw"
@@ -512,11 +472,7 @@ def send_raw_chat_message(
             final_content = dict(prep_res["content"])
             upload_summary = prep_res.get("upload")
             # Re-validate final assembled content against strict Schema before sending!
-            recheck = im_proto.validate_raw_message_payload(
-                mtype,
-                final_content,
-                allow_experimental_voice=eff_voice_gate,
-            )
+            recheck = im_proto.validate_raw_message_payload(mtype, final_content)
             if not recheck.get("ok"):
                 return {
                     "dispatched": False,
@@ -633,6 +589,31 @@ def send_raw_chat_message(
             }
 
         # Definite server rejection (HTTP 4xx/5xx, non-zero outer status_code, or non-zero send status/check_code)
+        check_parsed = (
+            send_body.get("check_message_parsed")
+            if isinstance(send_body.get("check_message_parsed"), dict)
+            else im_proto.parse_send_check_message(check_msg)
+        )
+        if check_parsed.get("rejected"):
+            db.db_set_state("fsm_state", "IDLE", db_path=ctx.db_path)
+            cb_sc = check_parsed.get("status_code")
+            cb_rc = check_parsed.get("raw_check_code")
+            return {
+                "ok": False,
+                "status": ledger.STATUS_FAILED_DEFINITE,
+                "exit_code": EXIT_FAILED_DEFINITE,
+                "error": "im_send_shadow_filtered",
+                "detail": f"Server callback rejected/shadow-filtered message (callback_status={cb_sc}, raw_check_code={cb_rc}).",
+                "cid": server_msg_id or client_msg_id,
+                "payload": {
+                    **base_payload,
+                    "verified": False,
+                    "shadow_filtered": True,
+                    "callback_status_code": cb_sc,
+                    "raw_check_code": cb_rc,
+                },
+            }
+
         if http_status >= 400 or (outer_sc is not None and outer_sc != 0) or (inner_status not in (0, None)) or (check_code not in (0, None)):
             db.db_set_state("fsm_state", "IDLE", db_path=ctx.db_path)
             rate_limited = bool(
@@ -674,6 +655,11 @@ def send_raw_chat_message(
                 )
                 if after_err_icons > base_err_icons or (matched_item and matched_item.get("has_failed_icon")):
                     break
+                if matched_item and (
+                    matched_item.get("is_self_visible_only")
+                    or (matched_item.get("im_callback_status_code") not in (None, "", "0"))
+                ):
+                    break
                 if matched_item and matched_item.get("is_delivered") and not matched_item.get("is_sending"):
                     break
             time.sleep(0.25)
@@ -695,6 +681,33 @@ def send_raw_chat_message(
                     **base_payload,
                     "verified": False,
                     "has_failed_icon": True,
+                    "readback_item": matched_item,
+                },
+            }
+
+        # Hard shadow-filter / ghost-message circuit breaker on Fiber readback (`s:visible` / `visible_code=1` / `im_callback_status_code!=0`)
+        if matched_item and (
+            matched_item.get("is_self_visible_only")
+            or (matched_item.get("im_callback_status_code") not in (None, "", "0"))
+        ):
+            db.db_set_state("fsm_state", "IDLE", db_path=ctx.db_path)
+            return {
+                "ok": False,
+                "status": ledger.STATUS_FAILED_DEFINITE,
+                "exit_code": EXIT_FAILED_DEFINITE,
+                "error": "im_send_shadow_filtered",
+                "detail": (
+                    f"Readback detected sender-only shadow-filtered ghost message "
+                    f"(is_self_visible_only={matched_item.get('is_self_visible_only')}, "
+                    f"im_callback_status_code={matched_item.get('im_callback_status_code')})."
+                ),
+                "cid": server_msg_id or client_msg_id,
+                "payload": {
+                    **base_payload,
+                    "verified": False,
+                    "shadow_filtered": True,
+                    "is_self_visible_only": bool(matched_item.get("is_self_visible_only")),
+                    "im_callback_status_code": matched_item.get("im_callback_status_code"),
                     "readback_item": matched_item,
                 },
             }
@@ -774,8 +787,6 @@ def send_raw_chat_message(
 
 
 __all__ = [
-    "VOICE_SEND_GATE_ENV",
-    "is_voice_send_enabled",
     "probe_conversation_context",
     "send_raw_chat_message",
 ]

@@ -351,8 +351,8 @@ class TestImProtoAndSayRaw(unittest.TestCase):
         self.assertEqual(dec["send_message_body"]["client_message_id"], "client-uuid-1")
 
     def test_say_raw_rejects_forbidden_unwhitelisted_and_invalid_schemas(self) -> None:
-        # High-risk forbidden types: location (502), red packet (2601), group invite (9996), system (1)
-        for bad_type in (1, 28, 502, 2601, 9996):
+        # High-risk / unsupported forbidden types: system (1), web voice (17), coupon (28), location (502), red packet (2601), group invite (9996)
+        for bad_type in (1, 17, 28, 502, 2601, 9996):
             res = im_proto.validate_raw_message_payload(bad_type, {"text": "x"})
             self.assertFalse(res["ok"])
             self.assertIn("forbidden_message_type", res["error"])
@@ -372,29 +372,15 @@ class TestImProtoAndSayRaw(unittest.TestCase):
         self.assertFalse(res_file["ok"])
         self.assertIn("schema_invalid_file", res_file["error"])
 
-        # Voice type=17 gated off by default!
-        valid_voice = {
-            "resource_url": {"uri": "tos-cn-o-0000/test.m4a", "url_list": []},
-            "duration": 2500,
-            "md5": "0" * 32,
-            "voice_wave": [0.2, 0.5, 0.8, 0.4],
-            "ai_audio_text": "",
-        }
-        res_v_off = im_proto.validate_raw_message_payload(17, valid_voice, allow_experimental_voice=False)
-        self.assertFalse(res_v_off["ok"])
-        self.assertEqual(res_v_off["error"], "voice_send_gate_disabled")
-
-        res_v_on = im_proto.validate_raw_message_payload(17, valid_voice, allow_experimental_voice=True)
-        self.assertTrue(res_v_on["ok"])
-
-        # Voice carrying forbidden skey rejected even when gate is on
-        res_v_skey = im_proto.validate_raw_message_payload(
-            17,
-            {**valid_voice, "skey": "f" * 64},
-            allow_experimental_voice=True,
+        # Verify parse_send_check_message detects shadow-filter 10502 / raw_check_code=1 (even when truncated)
+        cm_10502 = im_proto.parse_send_check_message(
+            '{"status_code":10502,"tips":"","raw_check_code":1,"truncated":'
         )
-        self.assertFalse(res_v_skey["ok"])
-        self.assertIn("unexpected_skey", res_v_skey["error"])
+        self.assertTrue(cm_10502["rejected"])
+        self.assertEqual(cm_10502["status_code"], 10502)
+        self.assertEqual(cm_10502["raw_check_code"], 1)
+        self.assertFalse(im_proto.parse_send_check_message("")["rejected"])
+        self.assertFalse(im_proto.parse_send_check_message('{"status_code":0,"raw_check_code":0}')["rejected"])
 
     def test_say_raw_dry_run_idempotency_unknown_audit_and_red_icon_abort(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -573,6 +559,69 @@ class TestImProtoAndSayRaw(unittest.TestCase):
             self.assertEqual(c_red, EXIT_FAILED_DEFINITE)
             self.assertEqual(p_red["error"], "chat_send_failed_red_icon")
             self.assertTrue(p_red.get("has_failed_icon"))
+
+            # 6. Shadow-filtered ghost message via check_message JSON (10502 / raw_check_code=1) -> FAILED_DEFINITE!
+            def mock_send_shadow(*_a: Any, **_kw: Any) -> Tuple[int, Dict[str, str], bytes]:
+                return 200, {}, _build_mock_im_send_response(
+                    server_message_id=7000000000000007002,
+                    check_code=0,
+                    check_message='{"status_code":10502,"tips":"","raw_check_code":1}',
+                )
+
+            p_sh1, c_sh1 = im_sender.send_raw_chat_message(
+                "示例好友",
+                message_type=150,
+                content_obj=file_content,
+                send=True,
+                task_id="task-file-shadow-1",
+                verify_timeout=0.5,
+                db_path=db_path,
+                send_env_file=send_env,
+                connect_chat_fn=lambda **_kw: (_FakeChatCDP(), {"created": False}),
+                health_check_fn=lambda _c: {"logged_in": True, "captcha_detected": False, "url": "https://www.douyin.com/chat"},
+                ensure_open_fn=lambda _c, _n, **_kw: {"ok": True, "found_via": "already_open"},
+                http_request_fn=mock_send_shadow,
+            )
+            self.assertEqual(c_sh1, EXIT_FAILED_DEFINITE)
+            self.assertEqual(p_sh1["error"], "im_send_shadow_filtered")
+            self.assertTrue(p_sh1.get("shadow_filtered"))
+            self.assertEqual(p_sh1.get("callback_status_code"), 10502)
+
+            # 7. Shadow-filtered ghost message via Fiber readback (s:visible / visible_code=1) -> FAILED_DEFINITE!
+            cdp_ghost = _FakeChatCDP(messages_seq=[{
+                "ok": True,
+                "error_icon_count": 0,
+                "items": [{
+                    "msg_id": "7000000000000007001",
+                    "server_id": "7000000000000007001",
+                    "client_id": "cid-ghost",
+                    "msg_type": 150,
+                    "kind": "file",
+                    "is_from_me": True,
+                    "is_delivered": False,
+                    "is_sending": False,
+                    "has_failed_icon": False,
+                    "is_self_visible_only": True,
+                    "im_callback_status_code": "10502",
+                }],
+            }])
+            p_sh2, c_sh2 = im_sender.send_raw_chat_message(
+                "示例好友",
+                message_type=150,
+                content_obj=file_content,
+                send=True,
+                task_id="task-file-shadow-2",
+                verify_timeout=0.5,
+                db_path=db_path,
+                send_env_file=send_env,
+                connect_chat_fn=lambda **_kw: (cdp_ghost, {"created": False}),
+                health_check_fn=lambda _c: {"logged_in": True, "captcha_detected": False, "url": "https://www.douyin.com/chat"},
+                ensure_open_fn=lambda _c, _n, **_kw: {"ok": True, "found_via": "already_open"},
+                http_request_fn=mock_send_ok,
+            )
+            self.assertEqual(c_sh2, EXIT_FAILED_DEFINITE)
+            self.assertEqual(p_sh2["error"], "im_send_shadow_filtered")
+            self.assertTrue(p_sh2.get("is_self_visible_only"))
 
 
 if __name__ == "__main__":
