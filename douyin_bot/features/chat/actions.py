@@ -252,7 +252,14 @@ def _is_image_message(msg: Any) -> bool:
 
 
 def _is_delivered_own_message(msg: Any) -> bool:
-    return isinstance(msg, dict) and bool(msg.get("is_from_me")) and not any(msg.get(k) for k in ("has_failed_icon", "is_sending", "is_recalled"))
+    if not isinstance(msg, dict) or not bool(msg.get("is_from_me")):
+        return False
+    if any(msg.get(k) for k in ("has_failed_icon", "is_sending", "is_recalled", "is_self_visible_only")):
+        return False
+    cb = msg.get("im_callback_status_code")
+    if cb not in (None, "", "0", 0):
+        return False
+    return True
 
 
 def _text_matches_audit(msg: Any, expected_text: str, mentions: List[str]) -> bool:

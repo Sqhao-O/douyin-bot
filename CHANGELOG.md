@@ -2,6 +2,23 @@
 
 本项目的所有重要版本变更均记录在此文件中。版本号遵循语义化版本（Semantic Versioning）规范。
 
+## [Unreleased]
+
+### Added
+- **富媒体 `read-chat` 结构化脱敏解析（#40）**：
+  - 在 `douyin_bot/js/chat_probe.js`、`douyin_bot/adapters/douyin/endpoints.py` 与 `douyin_bot/features/chat/helpers.py` 中新增语音（`type=17`，含 `ai_audio_text` 与波形）、文件（`type=150`）、自定义/热门表情（`type=5`）与视频（`type=30`）结构化解析，在探针层剥离签名查询串、`skey`、`inline_sign` 与 `inline_pic`；
+  - `--wrap-untrusted`（`douyin_bot/runtime/io_contract.py`）扩展覆盖 `voice.ai_audio_text`、`emoji.display_name`、`video.msg_hint` 及作用域隔离的 `file.name` / `file.format`。
+- **主机侧通用媒体上传底座与受控 `cmd 100` 原生发送（#39）**：
+  - 新增纯标准库 Protobuf 编解码与 Schema 门禁 `douyin_bot/adapters/douyin/im_proto.py`（严格 `message_type` 白名单/黑名单、确定性 UUIDv5 `client_message_id`、敏感预览脱敏）；
+  - 新增主机侧直传 `MediaUploader`（`douyin_bot/features/chat/im_upload.py`）：AWS4-HMAC-SHA256 签名上传、8 位小写 `Content-CRC32`、文件类服务端 GCM 加密缺失 fail-fast、进程内按账号/空间隔离 STS 缓存与流式 MD5（`20 MB` 上限，零浏览器 Base64 内存开销）；
+  - 新增 `say-raw`（`douyin_bot/features/chat/im_sender.py`），完整接入 12 步 `WriteWorkflowRunner`、5 态账本、跨会话 `conversation_id` 防串发校验、基线保护回读与红叹号/幽灵消息熔断。
+- **自定义/热门表情与本地 GIF 动图发送（#44）及原生文件发送（#41）**：
+  - 新增 `list-emojis`（只读拉取收藏/热门表情并去签名）、`say-emoji`（路径 1 零上传 `type=5/501`；路径 2 本地 `--gif` 上传 `zhenzhen` 发 `type=27/2703`）与 `say-file`（上传 `aweme_im_files` + 服务端 GCM 加密发 `type=150/15001`）；
+  - 同步更新 `bin/douyin_chat.py` `_FacadeModule` 门面转发与 AI Agent 操作手册（`README.md`、`SKILL.md`、`docs/MUSE_SKILL.md`、`docs/ARCHITECTURE.md`）。
+
+### Security & Hardening
+- **影子过滤（幽灵消息）熔断与 `#42` 止损固化**：实机验证确认网页端 `Refer.PC` 发送 `type=17` 语音触发服务端 `im_callback_status_code=10502` + `s:visible` 仅发信方可见幽灵消息，已按 `#42` 止损方案撤回实验发语音代码并永久在 `FORBIDDEN_MESSAGE_TYPES` 封禁 `type=17`，同时全链路（含 `--audit-retry`）对任意影子过滤回调立即落 `FAILED_DEFINITE`（退出码 `4`）。
+
 ## [2.1.0] - 2026-12-23
 
 首个面向社区公开开源的正式版本，确立**零后台常驻、单依赖（`websocket-client`）、纯 POSIX（Linux / macOS / Windows WSL2）原生 CDP 运行时**与**人机协同（Human-in-the-Loop）安全架构**。

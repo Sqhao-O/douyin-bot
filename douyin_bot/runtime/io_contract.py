@@ -67,9 +67,18 @@ UNTRUSTED_UGC_KEYS = frozenset(
         "liked_comment_text",
         "chapter_abstract",
         "top_comments",
+        "ai_audio_text",
+        "display_name",
+        "msg_hint",
     }
 )
 UNTRUSTED_UGC_MAP_KEYS = frozenset({"member_map"})
+UNTRUSTED_NESTED_KEYS = frozenset(
+    {
+        ("file", "name"),
+        ("file", "format"),
+    }
+)
 
 _INVISIBLE_FORMAT_RE = re.compile(
     r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180e"
@@ -132,29 +141,30 @@ def _wrap_untrusted_values(obj: Any) -> Any:
     return obj
 
 
-def wrap_untrusted_payload(obj: Any, *, _is_root: bool = True) -> Any:
+def wrap_untrusted_payload(obj: Any, *, _is_root: bool = True, _parent_key: Optional[str] = None) -> Any:
     """Recursively wrap untrusted Douyin UGC string fields for LLM/Agent prompt-injection safety."""
     if isinstance(obj, (list, tuple)):
-        return [wrap_untrusted_payload(v, _is_root=False) for v in obj]
+        return [wrap_untrusted_payload(v, _is_root=False, _parent_key=None) for v in obj]
     if isinstance(obj, dict):
         out = {}
         for k, v in obj.items():
+            is_nested_ugc = isinstance(k, str) and _parent_key is not None and (_parent_key, k) in UNTRUSTED_NESTED_KEYS
             if isinstance(k, str) and k in UNTRUSTED_UGC_MAP_KEYS:
                 out[k] = _wrap_untrusted_values(v)
-            elif isinstance(k, str) and k in UNTRUSTED_UGC_KEYS:
+            elif isinstance(k, str) and (k in UNTRUSTED_UGC_KEYS or is_nested_ugc):
                 if isinstance(v, str) and v:
                     out[k] = wrap_untrusted_text(v)
                 elif isinstance(v, (list, tuple)):
                     out[k] = [
                         wrap_untrusted_text(item)
                         if isinstance(item, str) and item
-                        else wrap_untrusted_payload(item, _is_root=False)
+                        else wrap_untrusted_payload(item, _is_root=False, _parent_key=None)
                         for item in v
                     ]
                 else:
-                    out[k] = wrap_untrusted_payload(v, _is_root=False)
+                    out[k] = wrap_untrusted_payload(v, _is_root=False, _parent_key=k)
             else:
-                out[k] = wrap_untrusted_payload(v, _is_root=False)
+                out[k] = wrap_untrusted_payload(v, _is_root=False, _parent_key=k if isinstance(k, str) else None)
         if _is_root:
             out["untrusted_boundary"] = UNTRUSTED_BOUNDARY_TAG
         return out
@@ -294,6 +304,7 @@ __all__ = [
     "UNTRUSTED_BOUNDARY_TAG",
     "UNTRUSTED_UGC_KEYS",
     "UNTRUSTED_UGC_MAP_KEYS",
+    "UNTRUSTED_NESTED_KEYS",
     "sanitize_surrogates",
     "wrap_untrusted_text",
     "wrap_untrusted_payload",

@@ -34,7 +34,7 @@
    - 仅当准备对同一作品紧接着互动时使用 `read --keep-page` + `engage --reuse-if-loaded`；任务链收尾务必确保已停泊（不确定时补一次 `park-work`）。
 5. **路径与端点环境变量**（Pi 侧按需覆盖；优先 `DOUYIN_BOT_*`，只读兼容旧 `SEESTARS_*`）：`DOUYIN_BOT_STATE_DIR`（默认 `~/.local/share/douyin-bot`，旧 `/var/lib/seestars` 仍可回退）、`DOUYIN_BOT_BIN_DIR`、`DOUYIN_BOT_TMP_DIR`（默认 `<system_tmp>/douyin-bot`）、`DOUYIN_BOT_CDP_HTTP`（默认 `http://127.0.0.1:9222`）、`DOUYIN_BOT_LOCKFILE`、`DOUYIN_BOT_CHROMIUM_SERVICE`。
 6. **Agent 写操作确定性 `--task-id` 与统一进程内互斥锁规范**：
-   - Muse 发起任何真实写操作（包含 `say`、`reply --send`、`chat-react --send`、`chat-recall --send`、`comment --send`、`like --send`、`favorite --send`、`comment-like --send`、`follow --send`、`share --send`、`engage --send`）时，**必须显式传入本次任务唯一且可复现的 `--task-id <id>`**（例如 `chat_20261223_001`），以便在 SSH 抖动或重试时触发 SQLite `douyin_actions` 5 态账本的跨重试严格幂等保护。
+   - Muse 发起任何真实写操作（包含 `say`、`reply --send`、`say-emoji --send`、`say-file --send`、`say-raw --send`、`chat-react --send`、`chat-recall --send`、`comment --send`、`like --send`、`favorite --send`、`comment-like --send`、`follow --send`、`share --send`、`engage --send`）时，**必须显式传入本次任务唯一且可复现的 `--task-id <id>`**（例如 `chat_20261223_001`），以便在 SSH 抖动或重试时触发 SQLite `douyin_actions` 5 态账本的跨重试严格幂等保护。
    - 全部浏览器/CDP 命令（含 `/chat` 全系命令、`canary`、`park-work`）均已纳入 CLI 统一进程内 POSIX 互斥锁保护（仅 `fsm`、`ledger`、`user`、`account reset` 等纯本地命令免锁）；`--no-lock` 仅限只读诊断，对 `say` 或任何 `--send` 命令传入 `--no-lock` 会零 CDP 立即返回退出码 `2`。
    - 若交互式人工 CLI 省略 `say` / `reply` / `chat-react` / `chat-recall` 的 `--task-id`，工具会自动生成 `auto_<uuid>` 单次审计键入账（不跨调用合并，避免重复发相同短语被误拦截），因此自动化重试链路必须由 Muse 自己传入确定性 `--task-id`（尤其 `chat-recall --target last_me` 严禁无 `--task-id` 盲目重试以免误撤上一条正常消息）。
 
@@ -83,6 +83,12 @@
    # 聊天发送（支持引用、群聊艾特、发图；如需先演练用 reply --chat ...）
    douyin-ctl.py say "示例群聊" "这个切入点很有意思" --quote last_other --mention "示例好友" --task-id chat_001
    douyin-ctl.py say "示例好友" --image /tmp/demo.png --task-id chat_img_001
+
+   # 收藏/热门表情、本地 GIF 动图与原生文件发送（默认 dry-run，显式 --send + 确定性 --task-id 执行）
+   douyin-ctl.py --wrap-untrusted list-emojis --source all --limit 30
+   douyin-ctl.py say-emoji "示例好友" --emoji-id <id> --task-id emoji_001 --send
+   douyin-ctl.py say-emoji "示例好友" --gif /tmp/demo.gif --task-id gif_001 --send
+   douyin-ctl.py say-file "示例好友" /tmp/demo.pdf --task-id file_001 --send
 
    # 气泡表情回应 / 撤回本人消息（默认 dry-run，显式 --send + 确定性 --task-id 执行）
    douyin-ctl.py chat-react "示例群聊" --target last_other --emoji 微笑 --task-id react_001 --send

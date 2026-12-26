@@ -458,6 +458,343 @@ def parse_im_send_response(
     }
 
 
+def _coerce_parsed_dict(parsed_content: Any) -> Optional[Dict[str, Any]]:
+    if isinstance(parsed_content, str):
+        s = parsed_content.strip()
+        if not s:
+            return None
+        try:
+            obj = json.loads(s)
+            return obj if isinstance(obj, dict) else None
+        except Exception:
+            return None
+    return parsed_content if isinstance(parsed_content, dict) else None
+
+
+def _coerce_int(val: Any) -> Optional[int]:
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, int):
+        return val
+    if isinstance(val, float):
+        return int(val) if val == val and abs(val) < 1e18 else None
+    if isinstance(val, str):
+        s = val.strip()
+        if not s:
+            return None
+        try:
+            return int(s)
+        except ValueError:
+            try:
+                fv = float(s)
+                return int(fv) if fv == fv and abs(fv) < 1e18 else None
+            except ValueError:
+                return None
+    return None
+
+
+def _coerce_float(val: Any) -> Optional[float]:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        fv = float(val)
+    except (TypeError, ValueError):
+        return None
+    if fv != fv or fv in (float("inf"), float("-inf")):
+        return None
+    return fv
+
+
+def _extract_sanitized_url_meta(raw: Any) -> Tuple[str, int, bool]:
+    """Extract (uri, url_count, has_url) without ever exposing signed query parameters."""
+    if not isinstance(raw, dict):
+        return "", 0, False
+    uri = str(raw.get("uri") or raw.get("oid") or "").strip()[:200]
+    url_count = 0
+    raw_cnt = _coerce_int(raw.get("url_count"))
+    if raw_cnt is not None and raw_cnt >= 0:
+        url_count = raw_cnt
+    else:
+        for k in ("url_list", "url_lists", "origin_url_list", "medium_url_list"):
+            lst = raw.get(k)
+            if isinstance(lst, list):
+                url_count = sum(1 for u in lst if isinstance(u, str) and u.strip())
+                if url_count > 0:
+                    break
+    has_url = bool(raw.get("has_url")) if "has_url" in raw else (url_count > 0)
+    return uri, url_count, has_url
+
+
+def parse_chat_voice_content(parsed_content: Any) -> Dict[str, Any]:
+    """
+    Parse Douyin IM voice message JSON (type=17) safely and read-only.
+    Never exposes signed `resource_url.url_list` query parameters in summary output.
+    """
+    obj = _coerce_parsed_dict(parsed_content)
+    if obj is None:
+        return {
+            "duration_ms": None,
+            "duration_sec": None,
+            "ai_audio_text": "",
+            "uri": "",
+            "md5": "",
+            "voice_wave": [],
+            "has_audio_url": False,
+            "audio_url_count": 0,
+            "degraded": True,
+        }
+    dur_ms = _coerce_int(obj.get("duration"))
+    if dur_ms is not None and dur_ms < 0:
+        dur_ms = None
+    dur_sec = round(dur_ms / 1000.0, 2) if dur_ms is not None else None
+    ai_text = str(obj.get("ai_audio_text") or "").strip()[:500]
+    uri, url_count, has_url = _extract_sanitized_url_meta(obj.get("resource_url"))
+    md5 = str(obj.get("md5") or "").strip()[:64]
+    raw_wave = obj.get("voice_wave")
+    wave: List[float] = []
+    if isinstance(raw_wave, list):
+        for v in raw_wave[:16]:
+            fv = _coerce_float(v)
+            if fv is not None:
+                wave.append(round(fv, 4))
+    degraded = dur_ms is None and not uri and not ai_text
+    return {
+        "duration_ms": dur_ms,
+        "duration_sec": dur_sec,
+        "ai_audio_text": ai_text,
+        "uri": uri,
+        "md5": md5,
+        "voice_wave": wave,
+        "has_audio_url": has_url,
+        "audio_url_count": url_count,
+        "degraded": degraded,
+    }
+
+
+def parse_chat_file_content(parsed_content: Any) -> Dict[str, Any]:
+    """
+    Parse Douyin IM file message JSON (type=150, aweType=15001) safely and read-only.
+    Never exposes raw `skey` decryption secrets.
+    """
+    obj = _coerce_parsed_dict(parsed_content)
+    if obj is None:
+        return {
+            "name": "",
+            "format": "",
+            "data_size": None,
+            "uri": "",
+            "md5": "",
+            "awe_type": None,
+            "is_card": False,
+            "has_skey": False,
+            "degraded": True,
+        }
+    name = str(obj.get("name") or "").strip()[:200]
+    fmt = str(obj.get("format") or "").strip().lower()[:32]
+    if not fmt and "." in name:
+        fmt = name.rsplit(".", 1)[-1].strip().lower()[:32]
+    data_size = _coerce_int(obj.get("data_size"))
+    if data_size is not None and data_size < 0:
+        data_size = None
+    uri = str(obj.get("uri") or "").strip()[:200]
+    md5 = str(obj.get("md5") or "").strip()[:64]
+    awe_type = _coerce_int(obj.get("aweType") if "aweType" in obj else obj.get("awe_type"))
+    has_skey = bool(obj.get("has_skey")) if "has_skey" in obj else bool(str(obj.get("skey") or "").strip())
+    degraded = not name and data_size is None and not uri
+    return {
+        "name": name,
+        "format": fmt,
+        "data_size": data_size,
+        "uri": uri,
+        "md5": md5,
+        "awe_type": awe_type,
+        "is_card": bool(obj.get("is_card")),
+        "has_skey": has_skey,
+        "degraded": degraded,
+    }
+
+
+def parse_chat_emoji_content(parsed_content: Any) -> Dict[str, Any]:
+    """
+    Parse Douyin IM custom/big emoji message JSON (type=5, e.g. aweType=501/507/508) safely.
+    Distinguishes custom/favorite emojis from plain images and strips signed URL queries.
+    """
+    obj = _coerce_parsed_dict(parsed_content)
+    if obj is None:
+        return {
+            "id": "",
+            "image_id": "",
+            "package_id": None,
+            "awe_type": None,
+            "is_custom_favorite": False,
+            "display_name": "",
+            "emoji_type": "",
+            "emoji_source": "",
+            "emoji_from": "",
+            "image_type": "",
+            "sticker_type": None,
+            "width": None,
+            "height": None,
+            "uri": "",
+            "has_url": False,
+            "degraded": True,
+        }
+    awe_type = _coerce_int(obj.get("aweType") if "aweType" in obj else obj.get("awe_type"))
+    raw_id = obj.get("id")
+    emoji_id = str(raw_id).strip()[:64] if raw_id is not None and not isinstance(raw_id, bool) else ""
+    raw_img_id = obj.get("image_id")
+    image_id = str(raw_img_id).strip()[:64] if raw_img_id is not None and not isinstance(raw_img_id, bool) else ""
+    package_id = _coerce_int(obj.get("package_id"))
+    display_name = str(obj.get("display_name") or "").strip()[:80]
+    emoji_type = str(obj.get("emoji_type") or "").strip()[:64]
+    emoji_source = str(obj.get("emoji_source") or "").strip()[:64]
+    emoji_from = str(obj.get("emoji_from") or "").strip()[:64]
+    image_type = str(obj.get("image_type") or "").strip().lower()[:32]
+    sticker_type = _coerce_int(obj.get("sticker_type"))
+    width = _coerce_int(obj.get("width"))
+    height = _coerce_int(obj.get("height"))
+    uri, _url_cnt, has_url = _extract_sanitized_url_meta(obj.get("url"))
+    is_custom_fav = bool(
+        awe_type == 501
+        or emoji_type == "favorite_emoji"
+        or emoji_from == "favorite"
+        or emoji_source == "personal_upload"
+    )
+    degraded = not emoji_id and not image_id and not uri and not display_name
+    return {
+        "id": emoji_id,
+        "image_id": image_id,
+        "package_id": package_id,
+        "awe_type": awe_type,
+        "is_custom_favorite": is_custom_fav,
+        "display_name": display_name,
+        "emoji_type": emoji_type,
+        "emoji_source": emoji_source,
+        "emoji_from": emoji_from,
+        "image_type": image_type,
+        "sticker_type": sticker_type,
+        "width": width,
+        "height": height,
+        "uri": uri,
+        "has_url": has_url,
+        "degraded": degraded,
+    }
+
+
+def parse_chat_video_content(parsed_content: Any) -> Dict[str, Any]:
+    """
+    Parse Douyin IM native video message JSON (type=30, aweType=0) safely and read-only.
+    Handles string-second `duration` (e.g. "15.0") and never exposes `skey`, `inline_sign`,
+    `inline_pic`, or signed poster URLs.
+    """
+    obj = _coerce_parsed_dict(parsed_content)
+    if obj is None:
+        return {
+            "duration_sec": None,
+            "duration_raw": "",
+            "width": None,
+            "height": None,
+            "awe_type": None,
+            "vid": "",
+            "tkey": "",
+            "md5": "",
+            "is_new_encrypt": None,
+            "poster_oid": "",
+            "msg_hint": "",
+            "has_skey": False,
+            "degraded": True,
+        }
+    raw_dur = obj.get("duration")
+    dur_raw = str(raw_dur).strip()[:32] if raw_dur is not None and not isinstance(raw_dur, bool) else ""
+    dur_sec = _coerce_float(raw_dur)
+    if dur_sec is not None and dur_sec < 0:
+        dur_sec = None
+    elif dur_sec is not None:
+        dur_sec = round(dur_sec, 2)
+    width = _coerce_int(obj.get("width"))
+    height = _coerce_int(obj.get("height"))
+    awe_type = _coerce_int(obj.get("aweType") if "aweType" in obj else obj.get("awe_type"))
+    msg_hint = str(obj.get("msgHint") or obj.get("msg_hint") or "").strip()[:80]
+
+    v_obj = obj.get("video") if isinstance(obj.get("video"), dict) else {}
+    vid = str(v_obj.get("vid") or "").strip()[:80]
+    tkey = str(v_obj.get("tkey") or "").strip()[:120]
+    md5 = str(v_obj.get("md5") or "").strip()[:64]
+    is_new_enc = _coerce_int(v_obj.get("is_new_encrypt"))
+    v_has_skey = bool(v_obj.get("has_skey")) if "has_skey" in v_obj else bool(str(v_obj.get("skey") or "").strip())
+
+    p_obj = obj.get("poster") if isinstance(obj.get("poster"), dict) else {}
+    poster_oid = str(p_obj.get("oid") or p_obj.get("uri") or "").strip()[:200]
+    p_has_skey = bool(p_obj.get("has_skey")) if "has_skey" in p_obj else bool(str(p_obj.get("skey") or "").strip())
+
+    degraded = dur_sec is None and width is None and height is None and not vid and not tkey
+    return {
+        "duration_sec": dur_sec,
+        "duration_raw": dur_raw,
+        "width": width,
+        "height": height,
+        "awe_type": awe_type,
+        "vid": vid,
+        "tkey": tkey,
+        "md5": md5,
+        "is_new_encrypt": is_new_enc,
+        "poster_oid": poster_oid,
+        "msg_hint": msg_hint,
+        "has_skey": bool(v_has_skey or p_has_skey),
+        "degraded": degraded,
+    }
+
+
+def parse_chat_rich_media(
+    msg_type: Any,
+    parsed_content: Any,
+    raw_text: str = "",
+) -> Optional[Tuple[str, str, Dict[str, Any], str]]:
+    """
+    Dispatch native rich-media chat message parsing for type 17 (voice), 150 (file),
+    5 (custom/big emoji), and 30 (video).
+    Returns `(kind, media_field_key, media_dict, display_text)` or None for non-rich types.
+    """
+    mtype = _coerce_int(msg_type)
+    if mtype == 17:
+        meta = parse_chat_voice_content(parsed_content)
+        if meta["ai_audio_text"]:
+            text = meta["ai_audio_text"]
+        elif meta["duration_sec"] is not None:
+            text = f"[语音 {meta['duration_sec']:.1f}s]"
+        else:
+            text = "[语音 type=17]"
+        return "voice", "voice", meta, text
+    if mtype == 150:
+        meta = parse_chat_file_content(parsed_content)
+        if meta["name"]:
+            text = f"[文件] {meta['name']}"
+        else:
+            text = "[文件 type=150]"
+        return "file", "file", meta, text
+    if mtype == 5:
+        meta = parse_chat_emoji_content(parsed_content)
+        if meta["display_name"]:
+            text = f"[表情] {meta['display_name']}"
+        elif meta["is_custom_favorite"]:
+            text = "[自定义表情]"
+        elif not meta["degraded"]:
+            text = "[表情]"
+        else:
+            text = "[表情 type=5]"
+        return "emoji", "emoji", meta, text
+    if mtype == 30:
+        meta = parse_chat_video_content(parsed_content)
+        if meta["duration_sec"] is not None:
+            text = f"[视频 {meta['duration_sec']:.1f}s]"
+        elif meta["msg_hint"]:
+            text = meta["msg_hint"]
+        else:
+            text = "[视频 type=30]"
+        return "video", "video", meta, text
+    return None
+
+
 def parse_share_work_content(parsed_content: Any) -> Optional[Dict[str, Any]]:
     """Parse Douyin IM share-aweme message JSON (type 77) into structured work metadata."""
     if isinstance(parsed_content, str):
@@ -533,5 +870,10 @@ __all__ = [
     "extract_feed_sample_aweme_ids",
     "parse_submit_response",
     "parse_im_send_response",
+    "parse_chat_voice_content",
+    "parse_chat_file_content",
+    "parse_chat_emoji_content",
+    "parse_chat_video_content",
+    "parse_chat_rich_media",
     "parse_share_work_content",
 ]
