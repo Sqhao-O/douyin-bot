@@ -33,9 +33,10 @@
    - `chat` Tab 专守 `/chat`，`work` Tab 专司浏览/阅读/互动，默认完成后自动停播静音并停泊至 `about:blank` 释放内存。
    - 仅当准备对同一作品紧接着互动时使用 `read --keep-page` + `engage --reuse-if-loaded`；任务链收尾务必确保已停泊（不确定时补一次 `park-work`）。
 5. **路径与端点环境变量**（Pi 侧按需覆盖；优先 `DOUYIN_BOT_*`，只读兼容旧 `SEESTARS_*`）：`DOUYIN_BOT_STATE_DIR`（默认 `~/.local/share/douyin-bot`，旧 `/var/lib/seestars` 仍可回退）、`DOUYIN_BOT_BIN_DIR`、`DOUYIN_BOT_TMP_DIR`（默认 `<system_tmp>/douyin-bot`）、`DOUYIN_BOT_CDP_HTTP`（默认 `http://127.0.0.1:9222`）、`DOUYIN_BOT_LOCKFILE`、`DOUYIN_BOT_CHROMIUM_SERVICE`。
-6. **Agent 写操作确定性 `--task-id` 强制规范**：
-   - Muse 发起任何真实写操作（包含 `say`、`reply --send`、`comment --send`、`like --send`、`favorite --send`、`comment-like --send`、`follow --send`、`share --send`、`engage --send`）时，**必须显式传入本次任务唯一且可复现的 `--task-id <id>`**（例如 `chat_20261223_001`），以便在 SSH 抖动或重试时触发 SQLite `douyin_actions` 5 态账本的跨重试严格幂等保护。
-   - 若交互式人工 CLI 省略 `say` / `reply` 的 `--task-id`，工具会自动生成 `auto_<uuid>` 单次审计键入账（不跨调用合并，避免重复发相同短语被误拦截），因此自动化重试链路必须由 Muse 自己传入确定性 `--task-id`。
+6. **Agent 写操作确定性 `--task-id` 与统一进程内互斥锁规范**：
+   - Muse 发起任何真实写操作（包含 `say`、`reply --send`、`chat-react --send`、`chat-recall --send`、`comment --send`、`like --send`、`favorite --send`、`comment-like --send`、`follow --send`、`share --send`、`engage --send`）时，**必须显式传入本次任务唯一且可复现的 `--task-id <id>`**（例如 `chat_20261223_001`），以便在 SSH 抖动或重试时触发 SQLite `douyin_actions` 5 态账本的跨重试严格幂等保护。
+   - 全部浏览器/CDP 命令（含 `/chat` 全系命令、`canary`、`park-work`）均已纳入 CLI 统一进程内 POSIX 互斥锁保护（仅 `fsm`、`ledger`、`account reset` 等纯本地命令免锁）；`--no-lock` 仅限只读诊断，对 `say` 或任何 `--send` 命令传入 `--no-lock` 会零 CDP 立即返回退出码 `2`。
+   - 若交互式人工 CLI 省略 `say` / `reply` / `chat-react` / `chat-recall` 的 `--task-id`，工具会自动生成 `auto_<uuid>` 单次审计键入账（不跨调用合并，避免重复发相同短语被误拦截），因此自动化重试链路必须由 Muse 自己传入确定性 `--task-id`（尤其 `chat-recall --target last_me` 严禁无 `--task-id` 盲目重试以免误撤上一条正常消息）。
 
 ---
 
@@ -83,14 +84,17 @@
    douyin-ctl.py say "示例群聊" "这个切入点很有意思" --quote last_other --mention "示例好友" --task-id chat_001
    douyin-ctl.py say "示例好友" --image /tmp/demo.png --task-id chat_img_001
 
-   # 气泡表情回应 / 撤回本人消息（默认 dry-run，显式 --send 才点击）
-   douyin-ctl.py chat-react "示例群聊" --target last_other --emoji 微笑 --send
-   douyin-ctl.py chat-recall "示例好友" --target last_me --send
+   # 气泡表情回应 / 撤回本人消息（默认 dry-run，显式 --send + 确定性 --task-id 执行）
+   douyin-ctl.py chat-react "示例群聊" --target last_other --emoji 微笑 --task-id react_001 --send
+   douyin-ctl.py chat-recall "示例好友" --target <msg_id> --task-id recall_001 --send
 
-   # 同作品一次加载串行赞/藏/评（若刚执行过 read --keep-page，可加 --reuse-if-loaded）
+   # 同作品一次加载串行赞/藏/评（默认 --dedupe same-text；若刚执行过 read --keep-page，可加 --reuse-if-loaded）
    douyin-ctl.py engage 7000000000000000001 --like --favorite --comment "很有启发" --task-id eng_001 --send
    ```
-   > 私信防假阳性说明：`say` / `reply --send` 会按 `text` / `image` / `image_text` 三模态核验输入框清空、IM 二进制 Protobuf HTTP 200、送达气泡及无红叹号/拒发 Toast。若同时传 `--image` 与文本且图片已确认但文本未验真，账本记为 `UNKNOWN_NEED_AUDIT`（`detail` 含 `image_confirmed_text_unverified`，退出码 `6`），**严禁原样重跑图文命令以免重复发图**，应先 `read-chat` 核实后按需仅补发纯文本。
+   > 私信与互动验真说明：
+   > - `/chat` 切会话强制按 Fiber `conversation.id` / `message.conversationId` 与卡片主标题分级验真，未切换成功即 fail-closed 返 `4`（`chat_open_target_mismatch`），绝不误发旧会话。
+   > - `say` / `reply --send` 按 `text` / `image` / `image_text` 三模态核验输入框清空、已完成且未 `loadingFailed` 的 IM 发送 HTTP 200、新增己方非发送中气泡及文案一致性。若同时传 `--image` 与文本且图片已确认但文本未验真，账本记为 `UNKNOWN_NEED_AUDIT`（`detail` 含 `image_confirmed_text_unverified`，退出码 `6`），**严禁原样重跑图文命令以免重复发图**；若图片已 `CONFIRMED` 后才遇验证码弹窗，账本仍保留 `CONFIRMED` 绝不降级重发。
+   > - `chat-react` 与 `chat-recall` 已派发点击但未获确切证据（徽标基线增量/已完成 200 或目标消失/撤回提示增量）时均落 `UNKNOWN_NEED_AUDIT`（退出码 `6`）；`engage` 多步退出码按 `3 > 6 > 5 > 4 > 2 > 1 > 0` 聚合，绝不掩盖评论 `6`。
 
 ### 2.2 轨道 B：低频人类式浏览与按情境分享
 
@@ -134,6 +138,7 @@
 | **账号指纹锁** | `douyin-ctl.py account status \| bind \| reset` | 仅存 SHA-256 哈希与脱敏预览；首次登录后执行 `bind`，写操作前自动校验防误登串号 |
 | **状态机与白名单** | `douyin-ctl.py fsm show`<br>`douyin-ctl.py fsm pause [reason]` / `resume [reason]`<br>`douyin-ctl.py fsm clear-cooldown`<br>`douyin-ctl.py fsm allow-chat "示例群聊"` | `show` 汇总 `patrol_state`、`allowed_chats`、`account_lock`、`cooldown` 与近期 `events`；非经用户确认勿随意 `resume`、`clear-cooldown` 或扩充白名单 |
 | **Tab 自愈与停泊** | `douyin-ctl.py ensure-chat`<br>`douyin-ctl.py park-work` | 恢复 `/chat` 水合态；将 `work` Tab 停泊回 `about:blank` 并切回 `chat` 前台 |
+| **5 态账本挂单排障（纯本地免锁）** | `douyin-ctl.py [--wrap-untrusted] ledger list [--pending-only] [--limit 20]`<br>`douyin-ctl.py ledger resolve <task_id> --status CONFIRMED\|FAILED_DEFINITE [--aweme-id <key>] [--action-type <type>] [--note <reason>]` | 零 CDP / 零锁查询最近账本与 `SENDING`/`UNKNOWN_NEED_AUDIT` 挂单；人工或只读核实后显式结案并写入 `events` 审计日志 |
 | **前端契约只读巡检（Canary）** | `douyin-ctl.py canary --suite core [--sample-aweme 7000000000000000001]`<br>`douyin-ctl.py canary --suite all --dump-sanitized-fixture /tmp/fx` | 零写操作校验 `/chat` 锚点、通用编辑器、热榜、推荐流与作品详情的 DOM/Fiber/XHR 契约健康度；出现漂移时可导出脱敏夹具排障 |
 
 ---
@@ -143,12 +148,12 @@
 | 退出码 | 语义 | Muse 必须采取的动作 |
 | :---: | :--- | :--- |
 | **`0`** | 成功（`CONFIRMED` / 远端已生效 `already` 零点击 / `dry-run` 通过 / 查重跳过） | 正常继续；如本步 `scp` 了 `storyboard` 或 `audio` 临时文件，阅后立即删除云端副本。 |
-| **`2`** | 参数非法、拒绝 `/chat` 作品操作或命中敏感信息拦截 | **严禁原样重试**。检查参数完整性（如 `--send` 必填 `--task-id`）或清理文本中的内网 IP、本机路径、密钥与敏感词后再决定是否重发。 |
-| **`3`** | 验证码 / 安全验证 / 登录失效 / `PAUSED_FOR_HUMAN` | **立即中止本轮所有抖音读写任务，绝不尝试绕过或重试！** 立刻通知用户并附上下方临时 VNC 人工恢复指引。 |
-| **`4`** | 明确失败（`FAILED_DEFINITE`：作品不可见、URL 漂移、元素遮挡、状态 `unclear`、接口拒发、私信红叹号或拒发 Toast） | 检查 `error_category`、`human_message`、`retryable`、`toast_text` 与 `rate_limited`：<br>• 若 `rate_limited=true`：已自动进入退避冷却（15m → 1h → 6h），立刻停止本轮写入。<br>• 若返回 `diag_screenshot`：可按需 `scp` 该小图到云端 VLM 识别弹窗/DOM 变化（阅后删除），切勿盲目循环重试。<br>• 若为明确业务限制（如 `3002123` 作者限评、对方未关注限发、`favorite_unsupported_on_article`）：直接放弃（绝不误当成验证码退出码 `3`）。 |
-| **`5`** | 安全闸拦截（零点击） | 按 `error` / `blocked_by` 分支处理，**绝不绕过**：<br>• `account_mismatch` → **立即告警用户并停止所有写操作**，等待用户确认登录账号。<br>• `rate_limit_cooldown_active`（`rate_limit_cooldown:*`）→ 严格等待至 `cooldown.retry_after`（剩余 `cooldown_remaining_sec` 秒），切勿擅自 `fsm clear-cooldown`。<br>• `write_fuse_tripped` → 已达高阈值防失控写熔断上限（`DOUYIN_BOT_FUSE_*` / `SEESTARS_FUSE_*`），停止同桶写入并提醒用户核查。<br>• `ALLOW_SEND!=1` / 非白名单会话 → 尊重门禁，停止写入。 |
-| **`6`** | `UNKNOWN_NEED_AUDIT`（提交状态未决或账本待审计阻塞） | **严禁自动重试！** 必须先调用只读命令（`comments` / `read` / `read-chat`）确认远端是否已生效：<br>• 高评/万评作品若已知候选 `cid`（如 `dom_cid` 或历史记录），直接用 `douyin-ctl.py comments <aweme_id> --insert-ids <cid> --limit 5` 执行 `O(1)` 服务端置顶核验，无需在热评排序列表中盲目翻页；无 `cid` 时也可结合返回的 `diag_screenshot` 辅助确认。<br>• 若 `detail` 含 `image_confirmed_text_unverified`（图文并传图片已送达、文本未验真），**严禁重跑带 `--image` 的命令**，确认后按需改用新 `--task-id` 仅补发纯文本。<br>• 仅在只读审计证实远端确未生效时，才允许使用相同 `--task-id` 显式加 `--audit-retry` 补发一次。 |
-| **`75`** | 并发忙锁或等锁超时（`run-with-lock.sh`） | 说明另一条任务正在占用 CDP 锁（`stdout` 含 `lock_busy` JSON）。跳过本步或稍后退避重试，**禁止**强加 `--no-lock` 并发执行写操作。 |
+| **`2`** | 参数非法、拒绝 `/chat` 作品操作、写命令违规传 `--no-lock` 或命中敏感信息拦截 | **严禁原样重试**。检查参数完整性（如 `--send` 必填 `--task-id`、写命令禁 `--no-lock`）或清理文本中的内网 IP、本机路径、密钥与敏感词后再决定是否重发。 |
+| **`3`** | 验证码 / 安全验证 / 登录失效 / `PAUSED_FOR_HUMAN` | **立即中止本轮所有抖音读写任务，绝不尝试绕过或重试！** 立刻通知用户并附上下方临时 VNC 人工恢复指引（若图片等动作已 `CONFIRMED` 后才遇验证码，账本保持 `CONFIRMED` 绝不重复发送）。 |
+| **`4`** | 明确失败（`FAILED_DEFINITE`：作品不可见、会话切换目标不匹配 `chat_open_target_mismatch`、URL 漂移、元素遮挡、状态 `unclear`、接口拒发、私信红叹号或拒发 Toast） | 检查 `error_category`、`human_message`、`retryable`、`toast_text` 与 `rate_limited`：<br>• 若 `rate_limited=true`：已自动进入退避冷却（15m → 1h → 6h），立刻停止本轮写入。<br>• 若返回 `diag_screenshot`：可按需 `scp` 该小图到云端 VLM 识别弹窗/DOM 变化（阅后删除），切勿盲目循环重试。<br>• 若为明确业务限制（如 `3002123` 作者限评、对方未关注限发、`favorite_unsupported_on_article`）：直接放弃（绝不误当成验证码退出码 `3`）。 |
+| **`5`** | 安全闸拦截（全系写命令含 `/chat` `say`/`--send` 零 CDP 立即拦截） | 按 `error` / `blocked_by` 分支处理，**绝不绕过**：<br>• `account_mismatch` → **立即告警用户并停止所有写操作**，等待用户确认登录账号。<br>• `rate_limit_cooldown_active`（`rate_limit_cooldown:*`）→ 严格等待至 `cooldown.retry_after`（剩余 `cooldown_remaining_sec` 秒），切勿擅自 `fsm clear-cooldown`。<br>• `write_fuse_tripped` → 已达高阈值防失控写熔断上限（`DOUYIN_BOT_FUSE_*` / `SEESTARS_FUSE_*`），停止同桶写入并提醒用户核查。<br>• `ALLOW_SEND!=1` / 非白名单会话 → 尊重门禁，停止写入（绝不静默降级 `dry-run` 返 `0`）。 |
+| **`6`** | `UNKNOWN_NEED_AUDIT`（提交状态未决或账本待审计阻塞，含 `engage` 按 `3 > 6 > 5 > 4 > 2 > 1 > 0` 聚合的未决态） | **严禁自动重试！** 先用 `douyin-ctl.py ledger list --pending-only` 查看未决挂单，并调用只读命令（`comments` / `read` / `read-chat`）确认远端是否已生效：<br>• 高评/万评作品若已知候选 `cid`，直接用 `douyin-ctl.py comments <aweme_id> --insert-ids <cid> --limit 5` 执行 `O(1)` 置顶核验；无 `cid` 且热评快照非穷举（`exhaustive: false`）或 `--author` 为空时，`--audit-retry` 会拒绝自动释放防重评。<br>• 私信 `--audit-retry` 强制受账本时间窗约束且 fail-closed：纯图无可靠时间证据、图文半成（`image_confirmed_text_unverified`）或读消息失败均返回 `6` 绝不重复发图；确认半成后仅可用新 `--task-id` 补发纯文本。<br>• `chat-recall --audit-retry` 需显式 `msg_id` 或账本 `cid` 才允许核验；`chat-react --audit-retry` 为防重击取消表情回应恒 fail-closed 返 `6`。<br>• 人工或只读核实确认最终状态后，可调用 `douyin-ctl.py ledger resolve <task_id> --status CONFIRMED\|FAILED_DEFINITE --note "..."` 显式结案。 |
+| **`75`** | 并发忙锁或等锁超时（CLI 进程内 POSIX 锁 / `run-with-lock.sh`） | 说明另一条任务正在占用 CDP 锁（`stdout` 含 `lock_busy` / `lock_wait_timeout` 单行 JSON 与 `holder` 信息）。跳过本步或稍后退避重试，**禁止**强加 `--no-lock` 并发执行写操作（写命令传 `--no-lock` 亦会被直接拒返 `2`）。 |
 
 > 若出现退出码 `1`（SSH 断连或未捕获运行时异常），先检查网络与 `status`，最多轻度退避重试一次，仍异常则汇报用户。
 

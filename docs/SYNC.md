@@ -22,7 +22,7 @@
 | 路径 | 本地 `douyin-bot` → 常驻主机 (`sync-to-pi.sh`) | 常驻主机 → 本地 `douyin-bot` (`sync-from-pi.sh`) | 说明 |
 | :--- | :---: | :---: | :--- |
 | `douyin_bot/**`（含 `runtime/`、`adapters/`、`js/`、`features/`） | 同步 | 同步（仅 `git archive HEAD`） | 分层核心包与 JS 契约资产 |
-| `pyproject.toml`, `requirements.txt` | 同步 | 手动按需更新 | 包元数据与 Python 依赖清单 |
+| `pyproject.toml`, `requirements.txt`, `SKILL.md`, `docs/MUSE_SKILL.md` | 同步 | 手动按需更新 | 包元数据、Python 依赖清单与脱敏 AI Agent 操控说明 |
 | `bin/*.py`, `bin/*.sh`, `bin/xdg-open` | 同步 | 同步（仅 `git archive HEAD`） | 兼容门面与运维脚本 |
 | `tests/test_*.py`, `tests/fixtures/*` | 同步 | 同步（需复核全部使用合成测试 ID/通用文案） | 离线单测与脱敏 DOM/XHR 夹具 |
 | `scripts/migrate-pi5.sh` | 同步 | 手动按需更新 | 树莓派状态目录零停机迁移脚本（默认 dry-run） |

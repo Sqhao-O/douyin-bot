@@ -189,7 +189,7 @@ if [[ ${APPLY} -eq 0 ]]; then
 fi
 
 if [[ ${APPLY} -eq 1 ]]; then
-  run_ssh "mkdir -p '${PI_APP_DIR}/douyin_bot' '${PI_APP_DIR}/bin' '${PI_APP_DIR}/tests' '${PI_APP_DIR}/scripts' '${PI_APP_DIR}/config'"
+  run_ssh "mkdir -p '${PI_APP_DIR}/douyin_bot' '${PI_APP_DIR}/bin' '${PI_APP_DIR}/tests' '${PI_APP_DIR}/scripts' '${PI_APP_DIR}/config' '${PI_APP_DIR}/docs'"
 fi
 
 echo
@@ -209,9 +209,15 @@ echo "=== Syncing scripts/ ==="
 rsync "${RSYNC_COMMON[@]}" --exclude "*.local*" "${REPO_ROOT}/scripts/" "${PI_SSH_TARGET}:${PI_APP_DIR}/scripts/"
 
 echo
-echo "=== Syncing pyproject.toml, requirements.txt & config templates ==="
+echo "=== Syncing pyproject.toml, requirements.txt, AI skill docs & config templates ==="
 rsync "${RSYNC_COMMON[@]}" "${REPO_ROOT}/pyproject.toml" "${PI_SSH_TARGET}:${PI_APP_DIR}/pyproject.toml"
 rsync "${RSYNC_COMMON[@]}" "${REPO_ROOT}/requirements.txt" "${PI_SSH_TARGET}:${PI_APP_DIR}/requirements.txt"
+if [[ -f "${REPO_ROOT}/SKILL.md" ]]; then
+  rsync "${RSYNC_COMMON[@]}" "${REPO_ROOT}/SKILL.md" "${PI_SSH_TARGET}:${PI_APP_DIR}/SKILL.md"
+fi
+if [[ -f "${REPO_ROOT}/docs/MUSE_SKILL.md" ]]; then
+  rsync "${RSYNC_COMMON[@]}" --include="MUSE_SKILL.md" --exclude="*" "${REPO_ROOT}/docs/" "${PI_SSH_TARGET}:${PI_APP_DIR}/docs/"
+fi
 rsync "${RSYNC_COMMON[@]}" "${REPO_ROOT}/config/send.env.example" "${PI_SSH_TARGET}:${PI_APP_DIR}/config/send.env.example"
 for tpl in chromium-flags.linux.txt chromium-flags.rpi5.txt; do
   if [[ -f "${REPO_ROOT}/config/${tpl}" ]]; then
@@ -268,6 +274,9 @@ if [[ ${COMMIT_REMOTE} -eq 1 ]]; then
     set -euo pipefail
     if [ -d '${PI_APP_DIR}/.git' ]; then
       ADD_LIST=(douyin_bot bin tests scripts pyproject.toml requirements.txt)
+      for docf in SKILL.md docs/MUSE_SKILL.md; do
+        [ -f '${PI_APP_DIR}/'\"\${docf}\" ] && ADD_LIST+=(\"\${docf}\")
+      done
       for cfg in config/send.env.example config/chromium-flags.linux.txt config/chromium-flags.rpi5.txt; do
         [ -f '${PI_APP_DIR}/'\"\${cfg}\" ] && ADD_LIST+=(\"\${cfg}\")
       done
