@@ -1,6 +1,6 @@
 # douyin-bot 架构白皮书与抗改版契约（Architecture Guide）
 
-本文档面向社区贡献者与上层 AI Agent 集成开发者，说明 `douyin-bot` 的四层解耦架构、双 Tab 隔离模型、5 态写工作流引擎、7 条核心红线以及 11 项实机验证的抖音网页版协议/DOM 真值。
+本文档面向社区贡献者与上层 AI Agent 集成开发者，说明 `douyin-bot` 的四层解耦架构、双 Tab 隔离模型、5 态写工作流引擎、7 条核心红线以及 13 项实机验证的抖音网页版协议/DOM 真值。
 
 ## 1. 四层系统架构概览
 
@@ -27,7 +27,7 @@ flowchart TD
     end
 
     subgraph Adapter["3. douyin_bot/adapters/douyin/ 抖音前端与协议契约真源"]
-        AdpSet["selectors.py / endpoints.py / errors.py / evidence.py / canary_spec.py"]
+        AdpSet["selectors.py / endpoints.py / errors.py / evidence.py / canary_spec.py / im_proto.py"]
     end
 
     subgraph Features["4. douyin_bot/features/ 业务域内聚模块"]
@@ -54,7 +54,7 @@ flowchart TD
    - 不包含任何抖音专有 CSS 选择器或业务路由；
    - 提供单次调用即连即断（零后台常驻进程）的原生 WebSocket `CDPClient`、跨平台互斥锁（Linux `flock` / macOS `fcntl.flock` / 纯 Python 模块兜底）、`CDPNetworkTap`、SQLite WAL 状态库、三层写安全护栏与 `WriteWorkflowRunner`。
 2. **`douyin_bot/js/`（无痕匿名纯函数资产）**：
-   - 7 份独立 `.js` 探针，每份均为纯匿名函数 `(function(args) { "use strict"; ... })`；
+   - 8 份独立 `.js` 探针，每份均为纯匿名函数 `(function(args) { "use strict"; ... })`；
    - 支持本地 `node --check` 语法检查与 Node `vm` 沙箱针对 `tests/fixtures/` 的离线行为单测。
 3. **`douyin_bot/adapters/douyin/`（抖音前端契约唯一真源）**：
    - 集中管理声明式 `SelectorSpec`、接口 URL 正则、错误码可读翻译、四级证据仲裁器（`evidence.py`）与 `canary` 只读探针规格；
@@ -91,7 +91,7 @@ flowchart TD
 
 > 上述红线由 `python3 scripts/arch-guard.py` 在本地与 GitHub Actions CI 中自动静态强制校验。
 
-## 5. 实机验证的 11 项抖音网页版协议与 DOM 真值备忘
+## 5. 实机验证的 13 项抖音网页版协议与 DOM 真值备忘
 
 社区贡献者在修改选择器或 JS 探针时，请务必注意以下已在实机验证的线上事实（避免踩入常见前端假设陷阱）：
 
@@ -108,6 +108,8 @@ flowchart TD
 | 9 | **群聊 `@mention` 弹层中群主/管理员 `roleTag`（`群主`/`管理员`）位于 DOM 首行、真实昵称在次行，且存在 3 层嵌套容器** | `features/chat/composer_ops.py` 做祖先去重，优先读显式 `userName` 子节点，分行回退时自动跳过 `群主`/`管理员` 标签行 |
 | 10 | **Wayland 后台 Tab 渲染节流与冷启动二段水合延迟**：热榜视频链接与作品评论区常晚于首个 XHR 1.5s–2.5s 挂载 | `canary` 连接 `work` Tab 时 `bring_to_front=True`（`finally` 停泊切回 `/chat`）并内置二段水合宽限窗口 |
 | 11 | **万评热帖新发评论翻页淹没**：热门视频按热度排序时，刚发布的新评论可能不在默认首屏评论流中 | `comments --insert-ids <cid>` 支持服务端 `O(1)` 置顶核验，结合评论区 Fiber `cid` 兜底提取确保可靠回执 |
+| 12 | **网页端原生 IM 媒体上传与 `cmd 100` 协议契约**：`upload/config/v2?aid=6383` 按空间分发短效 STS（`aweme_im_files` 文件、`zhenzhen` 动图/图片），经 `vod.bytedanceapi.com` AWS4-HMAC-SHA256 `ApplyUploadInner` → 直传二进制 POST（8 位小写 `Content-CRC32` + 文件类强制服务端 GCM 加密）→ `CommitUploadInner`，再向 `imapi.douyin.com/v1/message/send` 发送纯 Protobuf `cmd 100`（免 `a_bogus`）；收藏表情来自 `CUSTOM_STICKER_PAGE`（`aid=1128`）零上传复用 `type=5/501` | `features/chat/im_upload.py` 全程主机侧二进制流直传（零浏览器 Base64 防 OOM，进程内按账号/空间缓存 STS）；`adapters/douyin/im_proto.py` 强制 `message_type` 白名单/黑名单与 Schema 校验；`im_sender.py` 走完整 `WriteWorkflowRunner` + 确定性 UUIDv5 `client_message_id` |
+| 13 | **`cmd 100` 幽灵消息（影子过滤）陷阱**：网页端 `Refer.PC` 发送 `type=17` 原生语音等受限类型时，外层 Protobuf 返回 `status_code=0`、`send_status=0`、`check_code=0` 与非空 `server_message_id`，但 `check_message` 内嵌 JSON 返回 `{"status_code":10502,"raw_check_code":1}` 且 Fiber `ext` 回写 `im_callback_status_code="10502"`、`visible_code="1"`、`s:visible="<sender_uid>"`（仅发送者可见、对方收不到） | `im_proto.py` 永久封禁 `type=17` 并解析 `check_message` 内嵌拒绝码；`chat_probe.js` 严格过滤 `null` 防止字符串化误判；`im_sender.py`（含 `--audit-retry`）发现 `is_self_visible_only` 或非零 `im_callback_status_code` 立即熔断落 `FAILED_DEFINITE`（退出码 `4`） |
 
 ## 6. 前端改版后的“5 分钟夹具驱动修复”标准步骤
 

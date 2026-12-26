@@ -13,7 +13,7 @@
    - `chat` Tab 专守 `/chat`，严禁导航至其他路径；
    - `work` Tab 专职作品阅读、热榜、搜索、主页与互动，严禁打开 `/chat`，任务收尾 `finally` 必须调用 `stop_playback()` 停播静音并停泊回 `about:blank`（显式 `--keep-page` 或 `engage` 子步中间态除外）。
 4. **写操作生命周期与 5 态账本**：
-   - 所有写命令（`like`、`favorite`、`comment-like`、`comment`、`follow`、`share`、`reply`/`say`、`chat-react`、`chat-recall`）必须走 `WriteWorkflowRunner`、三层安全护栏（`guards.py`）与 SQLite `douyin_actions` 5 态账本；
+   - 所有写命令（`like`、`favorite`、`comment-like`、`comment`、`follow`、`share`、`reply`/`say`、`say-emoji`、`say-file`、`say-raw`、`chat-react`、`chat-recall`）必须走 `WriteWorkflowRunner`、三层安全护栏（`guards.py`）与 SQLite `douyin_actions` 5 态账本；
    - 默认 `dry-run`（需显式 `--send` 且 `send.env` 中 `DOUYIN_BOT_ALLOW_SEND=1` 才真实派发）；
    - 写动作派发后若验真超时或未决，必须置 `UNKNOWN_NEED_AUDIT` 并返回退出码 `6`，严禁自动重发点击，严禁误返回验证码退出码 `3`。
 5. **分级证据仲裁（`adapters/douyin/evidence.py`）**：
