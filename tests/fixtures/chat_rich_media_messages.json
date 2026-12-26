@@ -1,0 +1,220 @@
+{
+  "description": "Sanitized Phase 0 Douyin /chat rich-media message fixtures (type=17 voice, type=150 file, type=5 custom/interactive emoji, type=30 video, plus malformed edge cases). Zero PII, zero real signatures or secrets.",
+  "chat_name": "示例好友",
+  "specimens": [
+    {
+      "label": "voice_without_ai_text",
+      "box_idx": 5,
+      "msg_id": "7000000000000001001",
+      "msg_type": 17,
+      "is_from_me": false,
+      "sender_id": "200001",
+      "created_at": 1766500001000,
+      "kind": "voice",
+      "text": "2\"",
+      "parsed_content": {
+        "resource_url": {
+          "uri": "douyin-user-audio-file/synthetic_voice_001.mpeg",
+          "url_list": [
+            "https://example-cdn.invalid/douyin-user-audio-file/synthetic_voice_001.mpeg?x-expires=1766509999&x-signature=REDACTED_SIG_1",
+            "https://example-cdn-2.invalid/douyin-user-audio-file/synthetic_voice_001.mpeg?x-expires=1766509999&x-signature=REDACTED_SIG_2"
+          ]
+        },
+        "duration": 2581,
+        "md5": "0123456789abcdef0123456789abcdef",
+        "voice_wave": [0.2195, 0.4357, 0.9759, 0.6416],
+        "ai_audio_text": ""
+      }
+    },
+    {
+      "label": "voice_with_ai_text",
+      "box_idx": 4,
+      "msg_id": "7000000000000001002",
+      "msg_type": 17,
+      "is_from_me": false,
+      "sender_id": "200001",
+      "created_at": 1766500010000,
+      "kind": "voice",
+      "text": "4\"",
+      "parsed_content": {
+        "resource_url": {
+          "uri": "douyin-user-audio-file/synthetic_voice_002.mpeg",
+          "url_list": [
+            "https://example-cdn.invalid/douyin-user-audio-file/synthetic_voice_002.mpeg?x-signature=REDACTED_SIG_3"
+          ]
+        },
+        "duration": 4120,
+        "md5": "fedcba9876543210fedcba9876543210",
+        "voice_wave": [0.12, 0.55, 0.88, 0.34],
+        "ai_audio_text": "晚上记得一起开会"
+      }
+    },
+    {
+      "label": "file_type_150",
+      "box_idx": 3,
+      "msg_id": "7000000000000001003",
+      "msg_type": 150,
+      "is_from_me": false,
+      "sender_id": "200001",
+      "created_at": 1766500020000,
+      "kind": "file",
+      "text": "demo_spec_v1.pdf\n771.49 KB",
+      "parsed_content": {
+        "data_size": 790001,
+        "format": "pdf",
+        "name": "demo_spec_v1.pdf",
+        "md5": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "skey": "0000000000000000000000000000000000000000000000000000000000000001",
+        "uri": "tos-cn-o-00000/synthetic_file_obj_001",
+        "createdAt": 0,
+        "is_card": false,
+        "msgHint": "",
+        "aweType": 15001
+      }
+    },
+    {
+      "label": "custom_favorite_emoji_501",
+      "box_idx": 2,
+      "msg_id": "7000000000000001004",
+      "msg_type": 5,
+      "is_from_me": false,
+      "sender_id": "200001",
+      "created_at": 1766500030000,
+      "kind": "emoji",
+      "text": "",
+      "parsed_content": {
+        "aweType": 501,
+        "createdAt": 0,
+        "display_name": "",
+        "emoji_from": "favorite",
+        "emoji_source": "personal_upload",
+        "emoji_type": "favorite_emoji",
+        "height": 500,
+        "id": "7000000000000009001",
+        "image_id": 7000000000000009002,
+        "image_type": "webp",
+        "is_card": false,
+        "msgHint": "",
+        "package_id": -108844480001,
+        "resource_type": 0,
+        "sticker_type": 2,
+        "url": {
+          "uri": "tos-cn-o-0000/synthetic_fav_emoji_001",
+          "url_list": [
+            "https://example-cdn.invalid/obj/tos-cn-o-0000/synthetic_fav_emoji_001?x-signature=REDACTED_EMOJI_SIG"
+          ]
+        },
+        "width": 500
+      }
+    },
+    {
+      "label": "video_type_30",
+      "box_idx": 1,
+      "msg_id": "7000000000000001005",
+      "msg_type": 30,
+      "is_from_me": false,
+      "sender_id": "200001",
+      "created_at": 1766500040000,
+      "kind": "video",
+      "text": "",
+      "parsed_content": {
+        "aweType": 0,
+        "createdAt": 0,
+        "duration": "15.0",
+        "height": 1920,
+        "width": 1080,
+        "inline_pic": "SYNTHETIC_BASE64_SHOULD_NOT_LEAK",
+        "inline_sign": "1111111111111111111111111111111111111111111111111111111111111111",
+        "is_card": false,
+        "msgHint": "[视频]",
+        "poster": {
+          "oid": "tos-cn-o-00001/synthetic_poster_001",
+          "skey": "2222222222222222222222222222222222222222222222222222222222222222",
+          "origin_url_list": [
+            "https://example-cdn.invalid/tos-cn-o-00001/synthetic_poster_001?x-signature=REDACTED_POSTER_SIG"
+          ]
+        },
+        "video": {
+          "is_new_encrypt": 1,
+          "md5": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "skey": "33333333333333333333333333333333",
+          "tkey": "vid-v0d03synthetic000001",
+          "vid": "v0d03synthetic000001"
+        }
+      }
+    },
+    {
+      "label": "plain_text_control",
+      "box_idx": 0,
+      "msg_id": "7000000000000001006",
+      "msg_type": 7,
+      "is_from_me": true,
+      "sender_id": "999999",
+      "created_at": 1766500050000,
+      "kind": "text",
+      "text": "收到啦",
+      "parsed_content": {
+        "aweType": 700,
+        "text": "收到啦"
+      }
+    }
+  ],
+  "malformed_specimens": [
+    {
+      "label": "malformed_voice",
+      "box_idx": 3,
+      "msg_id": "7000000000000002001",
+      "msg_type": 17,
+      "is_from_me": false,
+      "sender_id": "200001",
+      "created_at": 1766500060000,
+      "kind": "text",
+      "text": "3\"",
+      "parsed_content": {
+        "duration": "not-a-number",
+        "resource_url": "broken",
+        "voice_wave": ["bad", null]
+      }
+    },
+    {
+      "label": "malformed_file",
+      "box_idx": 2,
+      "msg_id": "7000000000000002002",
+      "msg_type": 150,
+      "is_from_me": false,
+      "sender_id": "200001",
+      "created_at": 1766500061000,
+      "kind": "text",
+      "text": "",
+      "parsed_content": null
+    },
+    {
+      "label": "malformed_emoji",
+      "box_idx": 1,
+      "msg_id": "7000000000000002003",
+      "msg_type": 5,
+      "is_from_me": false,
+      "sender_id": "200001",
+      "created_at": 1766500062000,
+      "kind": "image",
+      "text": "",
+      "parsed_content": "{not valid json"
+    },
+    {
+      "label": "malformed_video",
+      "box_idx": 0,
+      "msg_id": "7000000000000002004",
+      "msg_type": 30,
+      "is_from_me": false,
+      "sender_id": "200001",
+      "created_at": 1766500063000,
+      "kind": "other",
+      "text": "",
+      "parsed_content": {
+        "duration": -5,
+        "video": "unexpected-str",
+        "poster": 12345
+      }
+    }
+  ]
+}

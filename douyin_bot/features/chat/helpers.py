@@ -333,14 +333,36 @@ def resolve_chat_messages(
         raw_ts = it.get("created_at") if it.get("created_at") not in (None, "") else it.get("create_time")
         time_fmt = format_chat_timestamp(raw_ts)
         time_dom = str(it.get("time_dom") or it.get("time") or "").strip()
-        share = build_share_work_info(it.get("parsed_content"))
-        text_urls = extract_urls_from_text(it.get("text") or "")
+        raw_msg_type = it.get("msg_type")
+        parsed_content = it.get("parsed_content")
+        rich = endpoints.parse_chat_rich_media(
+            raw_msg_type,
+            parsed_content,
+            raw_text=str(it.get("text") or ""),
+        )
+        if rich is not None:
+            kind_val, media_key, media_meta, display_text = rich
+            share = None
+            text_urls = extract_urls_from_text(media_meta.get("ai_audio_text") or "") if media_key == "voice" else []
+        else:
+            kind_val = it.get("kind") or "text"
+            display_text = it.get("text") or ""
+            media_key, media_meta = "", None
+            share = build_share_work_info(parsed_content)
+            text_urls = extract_urls_from_text(display_text)
 
         entry: Dict[str, Any] = {
             "box_idx": it["box_idx"], "msg_id": it.get("msg_id") or "", "sender": sender,
             "is_from_me": is_me, "time": time_fmt or time_dom,
-            "kind": it.get("kind") or "text", "text": it.get("text") or "",
+            "kind": kind_val, "text": display_text,
         }
+        if rich is not None and raw_msg_type is not None and not isinstance(raw_msg_type, bool):
+            try:
+                entry["msg_type"] = int(raw_msg_type)
+            except (TypeError, ValueError):
+                pass
+        if media_key and isinstance(media_meta, dict):
+            entry[media_key] = media_meta
         if sid:
             entry["sender_id"] = sid
         if sec_s := str(it.get("sec_sender") or "").strip():

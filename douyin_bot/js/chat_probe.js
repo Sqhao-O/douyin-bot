@@ -1,7 +1,7 @@
 (function(args) {
   "use strict";
   const opts = (args && typeof args === "object") ? args : {};
-  const action = String(opts.action || "inbox"); // "inbox" | "messages" | "snapshot_baseline" | "search_mode" | "scroller" | "find_visible_conversation" | "probe_open_chat"
+  const action = String(opts.action || "inbox"); // "inbox" | "messages" | "snapshot_baseline" | "search_mode" | "scroller" | "find_visible_conversation" | "probe_open_chat" | "conversation_context"
   const vw = Math.max(1, Number(window.innerWidth) || 0);
   const vh = Math.max(1, Number(window.innerHeight) || 0);
 
@@ -164,6 +164,97 @@
         120
       );
       if (sender && senderNick) putMember(sender, senderNick);
+      const stripUrlQuery = (u) => {
+        const s = safeStr(u, 300);
+        if (!s) return "";
+        const q = s.indexOf("?");
+        return q >= 0 ? s.slice(0, q) : s;
+      };
+      const sanitizeUrlObj = (uObj) => {
+        if (!uObj || typeof uObj !== "object") return null;
+        const rawList = safeGet(uObj, "url_list") || safeGet(uObj, "url_lists") || safeGet(uObj, "origin_url_list");
+        const arr = Array.isArray(rawList) ? rawList.filter(x => typeof x === "string" && x.trim()) : [];
+        const uri = safeStr(safeGet(uObj, "uri") || safeGet(uObj, "oid") || "", 200);
+        return {
+          uri: uri,
+          url_count: arr.length,
+          has_url: arr.length > 0,
+          url_preview: arr.length > 0 ? stripUrlQuery(arr[0]) : ""
+        };
+      };
+      const buildParsedSummary = (rawObj, mType) => {
+        if (!rawObj || typeof rawObj !== "object") return null;
+        const base = {
+          text: safeGet(rawObj, "text") !== undefined ? safeStr(safeGet(rawObj, "text"), 500) : null,
+          itemId: safeGet(rawObj, "itemId") || safeGet(rawObj, "aweme_id") || null,
+          awemeType: safeGet(rawObj, "awemeType") !== undefined ? safeGet(rawObj, "awemeType") : safeGet(rawObj, "aweme_type"),
+          content_name: safeGet(rawObj, "content_name") ? safeStr(safeGet(rawObj, "content_name"), 80) : null,
+          content_title: safeGet(rawObj, "content_title") ? safeStr(safeGet(rawObj, "content_title"), 200) : null,
+          image_count: safeGet(rawObj, "image_count") || null
+        };
+        const aweType = safeGet(rawObj, "aweType");
+        if (aweType !== undefined && aweType !== null) base.aweType = aweType;
+        const msgHint = safeGet(rawObj, "msgHint");
+        if (msgHint) base.msgHint = safeStr(msgHint, 80);
+
+        if (mType === 17) {
+          base.duration = safeGet(rawObj, "duration");
+          base.md5 = safeStr(safeGet(rawObj, "md5") || "", 64);
+          base.ai_audio_text = safeStr(safeGet(rawObj, "ai_audio_text") || "", 500);
+          const rawWave = safeGet(rawObj, "voice_wave");
+          if (Array.isArray(rawWave)) {
+            base.voice_wave = rawWave.slice(0, 16).filter(n => typeof n === "number" && Number.isFinite(n));
+          }
+          const ru = sanitizeUrlObj(safeGet(rawObj, "resource_url"));
+          if (ru) base.resource_url = ru;
+        } else if (mType === 150) {
+          base.name = safeStr(safeGet(rawObj, "name") || "", 200);
+          base.format = safeStr(safeGet(rawObj, "format") || "", 32);
+          base.data_size = safeGet(rawObj, "data_size");
+          base.uri = safeStr(safeGet(rawObj, "uri") || "", 200);
+          base.md5 = safeStr(safeGet(rawObj, "md5") || "", 64);
+          base.is_card = Boolean(safeGet(rawObj, "is_card"));
+          base.has_skey = Boolean(safeGet(rawObj, "skey"));
+        } else if (mType === 5) {
+          base.id = safeStr(safeGet(rawObj, "id") !== undefined ? safeGet(rawObj, "id") : "", 64);
+          base.image_id = safeGet(rawObj, "image_id") !== undefined ? String(safeGet(rawObj, "image_id")) : "";
+          base.package_id = safeGet(rawObj, "package_id") !== undefined ? safeGet(rawObj, "package_id") : null;
+          base.display_name = safeStr(safeGet(rawObj, "display_name") || "", 80);
+          base.emoji_type = safeStr(safeGet(rawObj, "emoji_type") || "", 64);
+          base.emoji_source = safeStr(safeGet(rawObj, "emoji_source") || "", 64);
+          base.emoji_from = safeStr(safeGet(rawObj, "emoji_from") || "", 64);
+          base.image_type = safeStr(safeGet(rawObj, "image_type") || "", 32);
+          base.sticker_type = safeGet(rawObj, "sticker_type");
+          base.width = safeGet(rawObj, "width");
+          base.height = safeGet(rawObj, "height");
+          const eu = sanitizeUrlObj(safeGet(rawObj, "url"));
+          if (eu) base.url = eu;
+        } else if (mType === 30) {
+          base.duration = safeGet(rawObj, "duration");
+          base.width = safeGet(rawObj, "width");
+          base.height = safeGet(rawObj, "height");
+          const vObj = safeGet(rawObj, "video");
+          if (vObj && typeof vObj === "object") {
+            base.video = {
+              vid: safeStr(safeGet(vObj, "vid") || "", 80),
+              tkey: safeStr(safeGet(vObj, "tkey") || "", 120),
+              md5: safeStr(safeGet(vObj, "md5") || "", 64),
+              is_new_encrypt: safeGet(vObj, "is_new_encrypt"),
+              has_skey: Boolean(safeGet(vObj, "skey"))
+            };
+          }
+          const pObj = safeGet(rawObj, "poster");
+          if (pObj && typeof pObj === "object") {
+            const pUrls = safeGet(pObj, "origin_url_list") || safeGet(pObj, "medium_url_list") || safeGet(pObj, "url_lists");
+            base.poster = {
+              oid: safeStr(safeGet(pObj, "oid") || safeGet(pObj, "uri") || "", 200),
+              has_skey: Boolean(safeGet(pObj, "skey")),
+              url_count: Array.isArray(pUrls) ? pUrls.length : 0
+            };
+          }
+        }
+        return base;
+      };
       foundMsg = {
         server_id: serverId,
         client_id: clientId,
@@ -182,14 +273,7 @@
         send_response_check_code: ext && safeGet(ext, "s:send_response_check_code") !== undefined ? String(safeGet(ext, "s:send_response_check_code")) : null,
         send_response_check_msg: ext ? safeStr(safeGet(ext, "s:send_response_check_msg"), 160) : null,
         is_group: convIsGroup !== null ? convIsGroup : (safeGet(m, "conversationBizType") === 2 || safeGet(m, "conversationType") === 2),
-        parsed_content: parsed && typeof parsed === "object" ? {
-          text: safeGet(parsed, "text") !== undefined ? safeStr(safeGet(parsed, "text"), 500) : null,
-          itemId: safeGet(parsed, "itemId") || safeGet(parsed, "aweme_id") || null,
-          awemeType: safeGet(parsed, "awemeType") !== undefined ? safeGet(parsed, "awemeType") : safeGet(parsed, "aweme_type"),
-          content_name: safeGet(parsed, "content_name") ? safeStr(safeGet(parsed, "content_name"), 80) : null,
-          content_title: safeGet(parsed, "content_title") ? safeStr(safeGet(parsed, "content_title"), 200) : null,
-          image_count: safeGet(parsed, "image_count") || null
-        } : null,
+        parsed_content: buildParsedSummary(parsed, typeof msgType === "number" ? msgType : null),
         depth: d
       };
     }
@@ -729,6 +813,66 @@
     };
   }
 
+  if (action === "conversation_context") {
+    // Internal read-only context for native IM sending (never emitted by check-inbox / read-chat).
+    const wantConvId = safeStr(opts.conversation_id || "", 120);
+    let conv = null;
+    try {
+      const cs = window.conversationStore;
+      if (cs && typeof cs === "object") {
+        if (wantConvId && cs.conversationMap && typeof cs.conversationMap.get === "function") {
+          conv = cs.conversationMap.get(wantConvId) || null;
+        }
+        if (!conv && cs.curConversation) {
+          conv = cs.curConversation;
+        }
+      }
+    } catch (_) {}
+    if (!conv) {
+      const nodes = querySafe(document, '[data-e2e="msg-item-content"], [data-e2e="msg-input"]');
+      for (const nd of nodes.slice(0, 4)) {
+        let f = getReactFiber(nd);
+        for (let d = 0; d < 25 && f; d++, f = f.return) {
+          const p = safeGet(f, "memoizedProps");
+          if (!p || typeof p !== "object") continue;
+          const c = safeGet(p, "conversation") || (safeGet(p, "messageConfig") && safeGet(safeGet(p, "messageConfig"), "conversation"));
+          if (c && typeof c === "object" && safeGet(c, "id")) {
+            conv = c;
+            break;
+          }
+        }
+        if (conv) break;
+      }
+    }
+    if (!conv) return { ok: false, error: "conversation_context_not_found" };
+    let ctxOpt = null;
+    try {
+      const ctx = typeof safeGet(conv, "getContext") === "function" ? conv.getContext() : null;
+      ctxOpt = ctx && typeof ctx.option === "object" ? ctx.option : null;
+    } catch (_) {}
+    const ci = safeGet(conv, "coreInfo");
+    const cType = safeGet(conv, "type");
+    const cBizType = safeGet(conv, "bizType");
+    const cInboxType = safeGet(conv, "inboxType");
+    return {
+      ok: true,
+      conversation_id: safeStr(safeGet(conv, "id") || "", 120),
+      conv_short_id: safeStr(safeGet(conv, "shortId") || "", 40),
+      conv_type: typeof cType === "number" ? cType : (typeof cBizType === "number" ? cBizType : 1),
+      biz_type: typeof cBizType === "number" ? cBizType : null,
+      inbox_type: typeof cInboxType === "number" ? cInboxType : 0,
+      ticket: safeStr(safeGet(conv, "ticket") || "", 512),
+      conversation_name: safeStr((ci && safeGet(ci, "name")) || safeGet(conv, "name") || "", 80),
+      is_group: (cBizType === 2) || (cType === 2) || (safeGet(conv, "isGroup") === true),
+      device_id: ctxOpt ? safeStr(safeGet(ctxOpt, "deviceId") || "", 64) : "",
+      user_id: ctxOpt ? safeStr(safeGet(ctxOpt, "userId") || "", 64) : "",
+      app_id: ctxOpt && typeof safeGet(ctxOpt, "appId") === "number" ? safeGet(ctxOpt, "appId") : 6383,
+      device_platform: ctxOpt ? safeStr(safeGet(ctxOpt, "devicePlatform") || "douyin_pc", 40) : "douyin_pc",
+      auth_type: ctxOpt && typeof safeGet(ctxOpt, "authType") === "number" ? safeGet(ctxOpt, "authType") : 1,
+      biz: ctxOpt ? safeStr(safeGet(ctxOpt, "biz") || "douyin_web", 40) : "douyin_web"
+    };
+  }
+
   if (action === "search_mode") {
     // Sticky search mode detection WITHOUT hardlocking CSS Modules classes
     const searchInput = querySafe(document, 'input[placeholder*="搜索"], input[type="search"], [role="searchbox"]')
@@ -1107,6 +1251,10 @@
 
     let kind = "text";
     if (fiber && fiber.msg_type === 77) kind = "share_aweme";
+    else if (fiber && fiber.msg_type === 17) kind = "voice";
+    else if (fiber && fiber.msg_type === 150) kind = "file";
+    else if (fiber && fiber.msg_type === 5) kind = "emoji";
+    else if (fiber && fiber.msg_type === 30) kind = "video";
     else if (fiber && (fiber.msg_type === 27 || fiber.msg_type === 111)) kind = "image";
     else if (hasImgBubble && !fiberText && !rawTextDom) kind = "image";
     else if (!rawTextDom && !fiberText) kind = "other";

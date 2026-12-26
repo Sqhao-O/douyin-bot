@@ -67,6 +67,9 @@ UNTRUSTED_UGC_KEYS = frozenset(
         "liked_comment_text",
         "chapter_abstract",
         "top_comments",
+        "ai_audio_text",
+        "display_name",
+        "msg_hint",
     }
 )
 UNTRUSTED_UGC_MAP_KEYS = frozenset({"member_map"})
