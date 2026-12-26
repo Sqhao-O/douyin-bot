@@ -13,6 +13,8 @@ from douyin_bot.adapters.douyin import im_proto
 from douyin_bot.features.chat import im_emoji, im_file, im_upload
 from douyin_bot.runtime import db, guards, ledger
 from douyin_bot.runtime.io_contract import (
+    EXIT_BLOCKED_GATE,
+    EXIT_CAPTCHA_OR_AUTH,
     EXIT_FAILED_DEFINITE,
     EXIT_INVALID_ARG,
     EXIT_OK,
@@ -51,7 +53,7 @@ def _make_mock_transport(
                         "stickers": [{
                             "id": 7000000000000009001,
                             "id_str": "7000000000000009001",
-                            "origin_package_id": -108844480001,
+                            "origin_package_id": -100000000001,
                             "width": 500,
                             "height": 500,
                             "animate_type": "webp",
@@ -73,8 +75,8 @@ def _make_mock_transport(
                 "status_code": 0,
                 "emoticon_data": {
                     "stickers": [{
-                        "id": 107972593,
-                        "single_hey_can_id": "107972593",
+                        "id": 100000001,
+                        "single_hey_can_id": "100000001",
                         "width": 240,
                         "height": 240,
                         "animate_type": "webp",
@@ -120,7 +122,7 @@ def _make_mock_transport(
                             "SessionKey": "session-key-media",
                             "UploadHeader": {},
                             "StoreInfos": [{
-                                "StoreUri": "tos-cn-o-18249/synthetic_media_uri",
+                                "StoreUri": "tos-cn-o-00000/synthetic_media_uri",
                                 "Auth": "tos-auth-media",
                             }],
                         }],
@@ -138,9 +140,9 @@ def _make_mock_transport(
                 "ResponseMetadata": {},
                 "Result": {
                     "Results": [{
-                        "Uri": "tos-cn-o-0000/synthetic_gif_uri" if is_gif else "tos-cn-o-18249/synthetic_file_uri",
+                        "Uri": "tos-cn-o-0000/synthetic_gif_uri" if is_gif else "tos-cn-o-00000/synthetic_file_uri",
                         "Encryption": {
-                            "Uri": "tos-cn-o-0000/synthetic_gif_uri" if is_gif else "tos-cn-o-18249/synthetic_file_uri",
+                            "Uri": "tos-cn-o-0000/synthetic_gif_uri" if is_gif else "tos-cn-o-00000/synthetic_file_uri",
                             "SecretKey": "c" * 64,
                             "SourceMd5": "d" * 32,
                             "Extra": {"img_width": "64", "img_height": "48", "img_size": "14"} if is_gif else {},
@@ -199,7 +201,7 @@ class TestImEmojiAndFile(unittest.TestCase):
             db.init_db(db_path)
             guards.allow_chat("示例好友", db_path=db_path)
 
-            # 2. Invalid emoji ID rejected fail-fast
+            # 2. Invalid emoji ID rejected fail-fast (single CDP session)
             p_bad, c_bad = im_emoji.run_say_emoji(
                 "示例好友",
                 emoji_id="999999999",
@@ -207,6 +209,8 @@ class TestImEmojiAndFile(unittest.TestCase):
                 db_path=db_path,
                 send_env_file=send_env,
                 connect_chat_fn=lambda **_kw: (_FakeChatCDP(), {}),
+                health_check_fn=lambda _c: {"logged_in": True, "captcha_detected": False, "url": "https://www.douyin.com/chat"},
+                ensure_open_fn=lambda _c, _n, **_kw: {"ok": True},
                 http_request_fn=transport,
             )
             self.assertEqual(c_bad, EXIT_INVALID_ARG)
@@ -230,7 +234,8 @@ class TestImEmojiAndFile(unittest.TestCase):
             self.assertEqual(p_dry["route"], "sticker_type5")
             self.assertEqual(len(captured_cmd100), 0)
 
-            # 4. Route 1 --send: zero upload, dispatches exact type=5 / aweType=501!
+            # 4. Route 1 --send: zero upload, SINGLE CDP session, dispatches exact type=5 / aweType=501!
+            cdp_connects = [0]
             cdp_ok = _FakeChatCDP(messages_seq=[{
                 "ok": True,
                 "error_icon_count": 0,
@@ -245,6 +250,11 @@ class TestImEmojiAndFile(unittest.TestCase):
                     "has_failed_icon": False,
                 }],
             }])
+
+            def _counting_connect(**_kw: Any):
+                cdp_connects[0] += 1
+                return cdp_ok, {}
+
             p_send, c_send = im_emoji.run_say_emoji(
                 "示例好友",
                 emoji_id="7000000000000009001",
@@ -253,18 +263,95 @@ class TestImEmojiAndFile(unittest.TestCase):
                 verify_timeout=0.5,
                 db_path=db_path,
                 send_env_file=send_env,
-                connect_chat_fn=lambda **_kw: (cdp_ok, {}),
+                connect_chat_fn=_counting_connect,
                 health_check_fn=lambda _c: {"logged_in": True, "captcha_detected": False, "url": "https://www.douyin.com/chat"},
                 ensure_open_fn=lambda _c, _n, **_kw: {"ok": True},
                 http_request_fn=transport,
             )
             self.assertEqual(c_send, EXIT_OK)
             self.assertTrue(p_send["verified"])
+            self.assertEqual(cdp_connects[0], 1)
+            self.assertEqual(p_send["emoji"]["id"], "7000000000000009001")
             self.assertEqual(len(captured_cmd100), 1)
             self.assertEqual(captured_cmd100[0]["message_type"], 5)
             self.assertEqual(captured_cmd100[0]["content"]["aweType"], 501)
-            self.assertEqual(captured_cmd100[0]["content"]["package_id"], -108844480001)
+            self.assertEqual(captured_cmd100[0]["content"]["package_id"], -100000000001)
             self.assertFalse(any("ApplyUploadInner" in u for u in captured_urls))
+
+            # 5. Pre-browser gate & ledger precheck MUST block Route 1 with ZERO CDP & ZERO HTTP calls!
+            pre_urls = len(captured_urls)
+
+            def _forbid_connect(**_kw: Any):
+                raise AssertionError("CDP must NOT be opened when blocked by pre-browser gate or ledger!")
+
+            # Already CONFIRMED task_id -> exit 0, 0 CDP, 0 HTTP
+            p_dup, c_dup = im_emoji.run_say_emoji(
+                "示例好友",
+                emoji_id="7000000000000009001",
+                send=True,
+                task_id="task-emoji-1",
+                db_path=db_path,
+                send_env_file=send_env,
+                connect_chat_fn=_forbid_connect,
+                http_request_fn=transport,
+            )
+            self.assertEqual(c_dup, EXIT_OK)
+            self.assertTrue(p_dup.get("skipped"))
+            self.assertEqual(len(captured_urls), pre_urls)
+
+            # PAUSED_FOR_HUMAN -> exit 3, 0 CDP, 0 HTTP
+            db.db_set_state("fsm_state", "PAUSED_FOR_HUMAN", db_path=db_path)
+            p_pau, c_pau = im_emoji.run_say_emoji(
+                "示例好友",
+                emoji_id="7000000000000009001",
+                send=True,
+                task_id="task-emoji-paused",
+                db_path=db_path,
+                send_env_file=send_env,
+                connect_chat_fn=_forbid_connect,
+                http_request_fn=transport,
+            )
+            self.assertEqual(c_pau, EXIT_CAPTCHA_OR_AUTH)
+            self.assertEqual(p_pau["error"], "fsm_paused_for_human")
+            self.assertEqual(len(captured_urls), pre_urls)
+            db.db_set_state("fsm_state", "IDLE", db_path=db_path)
+
+            # Non-whitelisted chat -> exit 5, 0 CDP, 0 HTTP
+            p_nwl, c_nwl = im_emoji.run_say_emoji(
+                "陌生人",
+                emoji_id="7000000000000009001",
+                send=True,
+                task_id="task-emoji-nwl",
+                db_path=db_path,
+                send_env_file=send_env,
+                connect_chat_fn=_forbid_connect,
+                http_request_fn=transport,
+            )
+            self.assertEqual(c_nwl, EXIT_BLOCKED_GATE)
+            self.assertEqual(len(captured_urls), pre_urls)
+
+    def test_fetch_emoji_catalog_nonzero_status_and_multi_resources(self) -> None:
+        def err_http(_m, _u, _h, _b, _t):
+            return 200, {}, json.dumps({"status_code": 8, "status_msg": "not logged in"}).encode("utf-8")
+
+        res_err = im_emoji.fetch_emoji_catalog("sessionid=x", source="favorite", http_request_fn=err_http)
+        self.assertFalse(res_err["ok"])
+        self.assertIn("favorite_status_8", res_err["errors"])
+
+        def multi_http(_m, _u, _h, _b, _t):
+            return 200, {}, json.dumps({
+                "status_code": 0,
+                "custom_sticker_page_list": {
+                    "resources": [
+                        {"stickers": [{"id_str": "1", "animate_url": {"uri": "u/1", "url_list": ["https://e.invalid/1"]}}]},
+                        {"stickers": [{"id_str": "2", "animate_url": {"uri": "u/2", "url_list": ["https://e.invalid/2"]}}]},
+                    ]
+                },
+            }).encode("utf-8")
+
+        res_multi = im_emoji.fetch_emoji_catalog("sessionid=x", source="favorite", http_request_fn=multi_http)
+        self.assertTrue(res_multi["ok"])
+        self.assertEqual([it["id"] for it in res_multi["items"]], ["1", "2"])
 
     def test_say_emoji_route2_local_gif_validation_dry_run_and_send(self) -> None:
         captured_cmd100: List[Dict[str, Any]] = []
@@ -428,7 +515,7 @@ class TestImEmojiAndFile(unittest.TestCase):
             self.assertEqual(c150["data_size"], len(demo_bytes))
             self.assertEqual(c150["md5"], im_upload.compute_md5_hex(demo_bytes))
             self.assertEqual(c150["skey"], "c" * 64)
-            self.assertEqual(c150["uri"], "tos-cn-o-18249/synthetic_file_uri")
+            self.assertEqual(c150["uri"], "tos-cn-o-00000/synthetic_file_uri")
             self.assertEqual(c150["createdAt"], 0)
             self.assertIs(c150["is_card"], False)
             self.assertEqual(c150["msgHint"], "")

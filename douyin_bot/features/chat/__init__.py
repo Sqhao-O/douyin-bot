@@ -35,7 +35,9 @@ from .im_upload import (
     STSCredentials,
     UploadError,
     compute_crc32_hex,
+    compute_file_md5_hex,
     compute_md5_hex,
+    derive_upload_account_key,
     sign_aws4_request,
     validate_upload_file_path,
 )
@@ -173,7 +175,9 @@ __all__ = [
     "STSCredentials",
     "UploadError",
     "compute_crc32_hex",
+    "compute_file_md5_hex",
     "compute_md5_hex",
+    "derive_upload_account_key",
     "sign_aws4_request",
     "validate_upload_file_path",
 ]

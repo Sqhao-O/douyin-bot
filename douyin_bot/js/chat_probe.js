@@ -227,7 +227,7 @@
           base.sticker_type = safeGet(rawObj, "sticker_type");
           base.width = safeGet(rawObj, "width");
           base.height = safeGet(rawObj, "height");
-          const eu = sanitizeUrlObj(safeGet(rawObj, "url"));
+          const eu = sanitizeUrlObj(safeGet(rawObj, "url")) || sanitizeUrlObj(safeGet(rawObj, "animate_url"));
           if (eu) base.url = eu;
         } else if (mType === 30) {
           base.duration = safeGet(rawObj, "duration");
@@ -255,11 +255,15 @@
         }
         return base;
       };
-      const sendRespStatus = ext && safeGet(ext, "s:send_response_status") !== undefined ? String(safeGet(ext, "s:send_response_status")) : null;
-      const sendRespCheckCode = ext && safeGet(ext, "s:send_response_check_code") !== undefined ? String(safeGet(ext, "s:send_response_check_code")) : null;
+      const safeExtStr = (obj, k, fallback) => {
+        const v = obj ? safeGet(obj, k) : undefined;
+        return (v !== undefined && v !== null) ? String(v) : fallback;
+      };
+      const sendRespStatus = safeExtStr(ext, "s:send_response_status", null);
+      const sendRespCheckCode = safeExtStr(ext, "s:send_response_check_code", null);
       const sendRespCheckMsg = ext ? safeStr(safeGet(ext, "s:send_response_check_msg"), 160) : null;
-      const imCallbackStatusCode = ext && safeGet(ext, "im_callback_status_code") !== undefined ? String(safeGet(ext, "im_callback_status_code")) : null;
-      const visibleCode = ext && safeGet(ext, "visible_code") !== undefined ? String(safeGet(ext, "visible_code")) : "";
+      const imCallbackStatusCode = safeExtStr(ext, "im_callback_status_code", null);
+      const visibleCode = safeExtStr(ext, "visible_code", "");
       const selfVisibleExt = ext ? safeStr(safeGet(ext, "s:visible"), 64) : "";
       const isSelfVisibleOnly = Boolean(visibleCode === "1" || selfVisibleExt);
       foundMsg = {
@@ -825,14 +829,21 @@
   if (action === "conversation_context") {
     // Internal read-only context for native IM sending (never emitted by check-inbox / read-chat).
     const wantConvId = safeStr(opts.conversation_id || "", 120);
+    const matchesWant = (c) => {
+      if (!c || typeof c !== "object") return false;
+      const cid = safeStr(safeGet(c, "id") || "", 120);
+      if (!cid) return false;
+      return !wantConvId || cid === wantConvId;
+    };
     let conv = null;
     try {
       const cs = window.conversationStore;
       if (cs && typeof cs === "object") {
         if (wantConvId && cs.conversationMap && typeof cs.conversationMap.get === "function") {
-          conv = cs.conversationMap.get(wantConvId) || null;
+          const hit = cs.conversationMap.get(wantConvId) || null;
+          if (matchesWant(hit)) conv = hit;
         }
-        if (!conv && cs.curConversation) {
+        if (!conv && matchesWant(cs.curConversation)) {
           conv = cs.curConversation;
         }
       }
@@ -845,7 +856,7 @@
           const p = safeGet(f, "memoizedProps");
           if (!p || typeof p !== "object") continue;
           const c = safeGet(p, "conversation") || (safeGet(p, "messageConfig") && safeGet(safeGet(p, "messageConfig"), "conversation"));
-          if (c && typeof c === "object" && safeGet(c, "id")) {
+          if (matchesWant(c)) {
             conv = c;
             break;
           }
@@ -853,7 +864,13 @@
         if (conv) break;
       }
     }
-    if (!conv) return { ok: false, error: "conversation_context_not_found" };
+    if (!conv) {
+      return {
+        ok: false,
+        error: "conversation_context_not_found",
+        requested_conversation_id: wantConvId
+      };
+    }
     let ctxOpt = null;
     try {
       const ctx = typeof safeGet(conv, "getContext") === "function" ? conv.getContext() : null;

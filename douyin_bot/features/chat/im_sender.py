@@ -14,7 +14,6 @@ Enforces ALL repository safety & anti-abuse invariants:
 from __future__ import annotations
 
 import json
-import os
 import random
 import time
 from pathlib import Path
@@ -22,9 +21,8 @@ from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 from douyin_bot.adapters.douyin import im_proto
 from douyin_bot.runtime import cdp as cdp_rt
-from douyin_bot.runtime import config, db, diag, guards, ledger, safety
+from douyin_bot.runtime import db, guards, ledger, safety
 from douyin_bot.runtime.io_contract import (
-    EXIT_BLOCKED_GATE,
     EXIT_CAPTCHA_OR_AUTH,
     EXIT_FAILED_DEFINITE,
     EXIT_INVALID_ARG,
@@ -46,9 +44,8 @@ from .actions import (
 )
 from .composer_ops import _snapshot_chat_baseline
 from .helpers import call_js_file, evaluate_chat_send_gates
-from .im_upload import HttpRequestFn, default_http_request, extract_cookie_header_from_cdp
+from .im_upload import HttpRequestFn, default_http_request, extract_cookie_header_from_cdp, sanitize_upload_error
 from .inbox import ensure_conversation_open
-from .messages import collect_chat_messages
 
 
 def probe_conversation_context(cdp: Any, conversation_id: str = "") -> Dict[str, Any]:
@@ -138,7 +135,7 @@ def _dispatch_cmd100_http(
         return {
             "ok": False,
             "dispatched": True,
-            "transport_error": str(exc)[:200],
+            "transport_error": sanitize_upload_error(str(exc))[:200],
             "http_status": 0,
             "decoded": None,
         }
@@ -159,6 +156,7 @@ def _find_matching_readback_msg(
     server_msg_id: str = "",
     client_msg_id: str = "",
     expected_msg_type: Optional[int] = None,
+    baseline: Optional[Dict[str, Any]] = None,
 ) -> Optional[Dict[str, Any]]:
     if not isinstance(raw_probe, dict) or not raw_probe.get("ok"):
         return None
@@ -175,6 +173,28 @@ def _find_matching_readback_msg(
     if expected_msg_type is not None:
         tail = raw_probe.get("tail_msg")
         if isinstance(tail, dict) and tail.get("is_from_me") and tail.get("msg_type") == expected_msg_type:
+            tail_sid = str(tail.get("server_id") or tail.get("msg_id") or "").strip()
+            tail_cid = str(tail.get("client_id") or "").strip()
+            if server_msg_id and tail_sid and tail_sid != server_msg_id:
+                return None
+            if client_msg_id and tail_cid and tail_cid != client_msg_id:
+                return None
+            if isinstance(baseline, dict):
+                base_key = str(baseline.get("baseline_tail_msg_key") or "").strip()
+                tail_key = str(raw_probe.get("tail_msg_key") or tail_sid or tail_cid or "").strip()
+                if base_key and tail_key == base_key:
+                    return None
+                base_tail = baseline.get("tail_msg") if isinstance(baseline.get("tail_msg"), dict) else {}
+                base_sid = str(base_tail.get("server_id") or base_tail.get("msg_id") or "").strip()
+                base_cid = str(base_tail.get("client_id") or "").strip()
+                if base_sid and tail_sid and tail_sid == base_sid:
+                    return None
+                if base_cid and tail_cid and tail_cid == base_cid:
+                    return None
+                base_self = baseline.get("baseline_self_count")
+                cur_self = raw_probe.get("self_count")
+                if isinstance(base_self, int) and isinstance(cur_self, int) and cur_self <= base_self:
+                    return None
             return tail
     return None
 
@@ -194,6 +214,7 @@ def send_raw_chat_message(
     action_type: str = "chat_send_raw",
     fuse_action_type: str = "chat_send",
     verify_timeout: float = 4.0,
+    resolve_content_fn: Optional[Callable[[WriteWorkflowContext, Dict[str, Any]], Dict[str, Any]]] = None,
     prepare_content_fn: Optional[Callable[[WriteWorkflowContext, Dict[str, Any]], Dict[str, Any]]] = None,
     cdp: Optional[Any] = None,
     db_path: Optional[Union[Path, str]] = None,
@@ -211,7 +232,7 @@ def send_raw_chat_message(
     when `dry_run=False` (e.g. to perform media upload right before `cmd 100` dispatch).
     """
     # 1. Fail-fast static allowlist + Schema validation BEFORE touching browser or network
-    if prepare_content_fn is None or content_obj is not None:
+    if (prepare_content_fn is None and resolve_content_fn is None) or content_obj is not None:
         v = im_proto.validate_raw_message_payload(message_type, content_obj)
         if not v.get("ok"):
             return {
@@ -271,7 +292,14 @@ def send_raw_chat_message(
 
     _connect_chat = connect_chat_fn or cdp_rt.connect_chat_hydrated
     _ensure_open = ensure_open_fn or ensure_conversation_open
-    state: Dict[str, Any] = {"fuse_recorded": False, "conv_ctx": None, "final_content": validated_content}
+    state: Dict[str, Any] = {
+        "fuse_recorded": False,
+        "conv_ctx": None,
+        "cookie_header": None,
+        "final_content": validated_content,
+        "msg_kind": msg_kind,
+        "resolved_extra_payload": {},
+    }
 
     def _validate(ctx: WriteWorkflowContext) -> Optional[Tuple[Dict[str, Any], int]]:
         if not ctx.dry_run and text_to_check:
@@ -305,8 +333,17 @@ def send_raw_chat_message(
                 "detail": "Unable to open conversation for read-only audit.",
                 "exit_code": EXIT_UNKNOWN_AUDIT,
             }
-        conv_ctx = probe_conversation_context(ctx.cdp, conversation_id=target_conv_id)
-        conv_id = str(conv_ctx.get("conversation_id") or target_conv_id or "")
+        expected_conv_id = str(opened.get("conversation_id") or target_conv_id or "").strip()
+        conv_ctx = probe_conversation_context(ctx.cdp, conversation_id=expected_conv_id)
+        conv_id = str(conv_ctx.get("conversation_id") or "").strip()
+        if not conv_ctx.get("ok") or not conv_id or (expected_conv_id and conv_id != expected_conv_id):
+            return {
+                "confirmed": False,
+                "absent": False,
+                "error": "audit_conversation_context_mismatch",
+                "detail": f"Audit conversation context mismatch (expected={expected_conv_id!r}, actual={conv_id!r}).",
+                "exit_code": EXIT_UNKNOWN_AUDIT,
+            }
         expected_client_id = im_proto.derive_client_message_id(
             ctx.task_id,
             conv_id,
@@ -331,7 +368,30 @@ def send_raw_chat_message(
                 continue
             sid = str(it.get("server_id") or it.get("msg_id") or "").strip()
             cid = str(it.get("client_id") or "").strip()
-            if (existing_cid and sid == existing_cid) or (not ctx.task_id_is_auto and cid == expected_client_id):
+            matched_id = bool(
+                (existing_cid and (sid == existing_cid or cid == existing_cid))
+                or (not ctx.task_id_is_auto and cid == expected_client_id)
+            )
+            if matched_id:
+                cb_code = it.get("im_callback_status_code")
+                if it.get("is_self_visible_only") or (cb_code not in (None, "", "0", 0)):
+                    ctx.existing_ledger_row = ledger.mark(
+                        ctx.task_id,
+                        ctx.target_key,
+                        ctx.action_type,
+                        ledger.STATUS_FAILED_DEFINITE,
+                        cid=sid or existing_cid or expected_client_id,
+                        detail="audit_found_shadow_filtered_ghost",
+                        db_path=ctx.db_path,
+                    )
+                    return {
+                        "confirmed": False,
+                        "absent": False,
+                        "error": "im_send_shadow_filtered",
+                        "detail": "audit_found_shadow_filtered_ghost",
+                        "shadow_filtered": True,
+                        "exit_code": EXIT_FAILED_DEFINITE,
+                    }
                 if it.get("has_failed_icon"):
                     return {"absent": True, "detail": "audit_found_failed_red_icon_safe_to_retry"}
                 if _is_delivered_own_message(it):
@@ -341,7 +401,7 @@ def send_raw_chat_message(
                         "detail": "audit_confirmed_raw_message_delivered",
                     }
 
-        # Fail-closed check: verify timestamp window coverage before releasing retry
+        # Fail-closed check: verify strict full-timestamp window coverage before releasing retry
         attempt_epoch = _extract_ledger_attempt_epoch(existing_row)
         if attempt_epoch is None or raw_probe.get("degraded"):
             return {
@@ -362,8 +422,27 @@ def send_raw_chat_message(
                 "detail": "audit_inconclusive:inflight_own_message",
                 "exit_code": EXIT_UNKNOWN_AUDIT,
             }
-        valid_epochs = [e for e in epochs if e is not None]
-        if not valid_epochs or (len(items) >= _AUDIT_MESSAGE_LIMIT and min(valid_epochs) >= window_start):
+        total_dom_boxes = int(raw_probe.get("total_dom_boxes") or len(items))
+        if not items:
+            if total_dom_boxes == 0 and not ctx.task_id_is_auto:
+                return {"absent": True, "detail": "audit_confirmed_client_id_absent"}
+            return {
+                "confirmed": False,
+                "absent": False,
+                "error": "audit_inconclusive",
+                "detail": "audit_inconclusive:no_messages_timestamp_evidence",
+                "exit_code": EXIT_UNKNOWN_AUDIT,
+            }
+        if any(e is None for e in epochs):
+            return {
+                "confirmed": False,
+                "absent": False,
+                "error": "audit_inconclusive",
+                "detail": "audit_inconclusive:missing_message_timestamps",
+                "exit_code": EXIT_UNKNOWN_AUDIT,
+            }
+        earliest_ts = min(e for e in epochs if e is not None)
+        if (len(items) >= _AUDIT_MESSAGE_LIMIT or total_dom_boxes > len(items)) and earliest_ts >= window_start:
             return {
                 "confirmed": False,
                 "absent": False,
@@ -393,26 +472,79 @@ def send_raw_chat_message(
                 "payload": {"chat": chat, "blocked_by": blocked_by, "chat_open": opened},
             }
 
-        conv_ctx = probe_conversation_context(ctx.cdp, conversation_id=target_conv_id)
+        expected_conv_id = str(opened.get("conversation_id") or target_conv_id or "").strip()
+        conv_ctx = probe_conversation_context(ctx.cdp, conversation_id=expected_conv_id)
         if not conv_ctx.get("ok") or not conv_ctx.get("conversation_id"):
             return {
                 "ok": False,
                 "error": conv_ctx.get("error") or "conversation_context_unavailable",
                 "exit_code": EXIT_FAILED_DEFINITE,
-                "payload": {"chat": chat, "blocked_by": blocked_by},
+                "payload": {"chat": chat, "expected_conversation_id": expected_conv_id, "blocked_by": blocked_by},
+            }
+        actual_conv_id = str(conv_ctx.get("conversation_id") or "").strip()
+        if expected_conv_id and actual_conv_id != expected_conv_id:
+            return {
+                "ok": False,
+                "error": "conversation_context_mismatch",
+                "exit_code": EXIT_FAILED_DEFINITE,
+                "payload": {
+                    "chat": chat,
+                    "expected_conversation_id": expected_conv_id,
+                    "actual_conversation_id": actual_conv_id,
+                    "blocked_by": blocked_by,
+                },
             }
         if not conv_ctx.get("ticket"):
             return {
                 "ok": False,
                 "error": "conversation_ticket_missing",
                 "exit_code": EXIT_FAILED_DEFINITE,
-                "payload": {"chat": chat, "conversation_id": conv_ctx.get("conversation_id"), "blocked_by": blocked_by},
+                "payload": {"chat": chat, "conversation_id": actual_conv_id, "blocked_by": blocked_by},
             }
         state["conv_ctx"] = conv_ctx
 
+        if resolve_content_fn is not None:
+            cookie_hdr = extract_cookie_header_from_cdp(ctx.cdp)
+            state["cookie_header"] = cookie_hdr
+            res = resolve_content_fn(ctx, {"conv_ctx": conv_ctx, "cookie_header": cookie_hdr})
+            if not isinstance(res, dict) or not res.get("ok"):
+                err_extra = res.get("payload") if isinstance(res, dict) and isinstance(res.get("payload"), dict) else {}
+                return {
+                    "ok": False,
+                    "error": (res.get("error") if isinstance(res, dict) else None) or "resolve_content_failed",
+                    "exit_code": int((res.get("exit_code") if isinstance(res, dict) else None) or EXIT_FAILED_DEFINITE),
+                    "payload": {**err_extra, "chat": chat, "blocked_by": blocked_by},
+                }
+            v_res = im_proto.validate_raw_message_payload(mtype, res.get("content"))
+            if not v_res.get("ok"):
+                return {
+                    "ok": False,
+                    "error": v_res.get("error") or "resolved_content_schema_invalid",
+                    "exit_code": EXIT_INVALID_ARG,
+                    "payload": {"chat": chat, "blocked_by": blocked_by, **v_res},
+                }
+            state["final_content"] = v_res["content"]
+            state["msg_kind"] = str(v_res.get("kind") or state["msg_kind"])
+            if isinstance(res.get("payload"), dict):
+                state["resolved_extra_payload"] = dict(res["payload"])
+            resolved_txt = (
+                str(state["final_content"].get("text") or "")
+                if mtype == im_proto.MSG_TYPE_TEXT
+                else (str(state["final_content"].get("name") or "") if mtype == im_proto.MSG_TYPE_STORY_OBJECT else "")
+            )
+            if not ctx.dry_run and resolved_txt:
+                sens_hit = guards.check_sensitive_text(resolved_txt, send_env_file=ctx.send_env_file)
+                if sens_hit:
+                    return {
+                        "ok": False,
+                        "error": sens_hit,
+                        "exit_code": EXIT_INVALID_ARG,
+                        "payload": {"chat": chat, "blocked_by": [sens_hit]},
+                    }
+
         client_msg_id = im_proto.derive_client_message_id(
             ctx.task_id,
-            str(conv_ctx["conversation_id"]),
+            actual_conv_id,
             mtype,
             is_auto=ctx.task_id_is_auto,
         )
@@ -422,38 +554,39 @@ def send_raw_chat_message(
             return {
                 "ok": True,
                 "payload": {
+                    **state["resolved_extra_payload"],
                     "chat": chat,
                     "sent": False,
                     "blocked_by": blocked_by,
                     "message_type": mtype,
-                    "kind": msg_kind,
-                    "conversation_id": conv_ctx["conversation_id"],
+                    "kind": state["msg_kind"],
+                    "conversation_id": actual_conv_id,
                     "conv_short_id": conv_ctx.get("conv_short_id", ""),
                     "conv_type": conv_ctx.get("conv_type"),
                     "inbox_type": conv_ctx.get("inbox_type"),
                     "has_ticket": True,
                     "client_message_id": client_msg_id,
-                    "content_preview": im_proto.redact_content_for_preview(validated_content),
+                    "content_preview": im_proto.redact_content_for_preview(state["final_content"]),
                 },
             }
 
         return {
             "ok": True,
             "payload": {
+                **state["resolved_extra_payload"],
                 "chat": chat,
                 "message_type": mtype,
-                "kind": msg_kind,
-                "conversation_id": conv_ctx["conversation_id"],
+                "kind": state["msg_kind"],
+                "conversation_id": actual_conv_id,
                 "client_message_id": client_msg_id,
             },
         }
 
     def _dispatch(ctx: WriteWorkflowContext) -> Dict[str, Any]:
-        db.db_set_state("fsm_state", "SEND_VERIFY", db_path=ctx.db_path)
         conv_ctx = state["conv_ctx"]
         client_msg_id = state["client_message_id"]
         baseline = _snapshot_chat_baseline(ctx.cdp)
-        cookie_hdr = extract_cookie_header_from_cdp(ctx.cdp)
+        cookie_hdr = state["cookie_header"] if isinstance(state.get("cookie_header"), str) else extract_cookie_header_from_cdp(ctx.cdp)
 
         final_content = dict(state["final_content"])
         upload_summary: Optional[Dict[str, Any]] = None
@@ -487,6 +620,7 @@ def send_raw_chat_message(
         state["final_content"] = final_content
         content_json = json.dumps(final_content, ensure_ascii=False, separators=(",", ":"))
 
+        db.db_set_state("fsm_state", "SEND_VERIFY", db_path=ctx.db_path)
         send_res = _dispatch_cmd100_http(
             cookie_header=cookie_hdr,
             conv_ctx=conv_ctx,
@@ -498,14 +632,27 @@ def send_raw_chat_message(
             ref_msg_info=ref_msg_info,
             http_request_fn=http_request_fn,
         )
-        if send_res.get("dispatched"):
-            ctx.dispatched = True
-            if not state["fuse_recorded"]:
-                guards.record_write_fuse_event(fuse_action_type, target_key=chat, db_path=ctx.db_path)
-                state["fuse_recorded"] = True
+        if not send_res.get("dispatched"):
+            db.db_set_state("fsm_state", "IDLE", db_path=ctx.db_path)
+            return {
+                "dispatched": False,
+                "ok": False,
+                "error": str(send_res.get("error") or "dispatch_aborted_before_send"),
+                "detail": str(send_res.get("detail") or ""),
+                "exit_code": EXIT_FAILED_DEFINITE,
+                "baseline": baseline,
+                "send_res": send_res,
+                "upload": upload_summary,
+                "client_message_id": client_msg_id,
+            }
+
+        ctx.dispatched = True
+        if not state["fuse_recorded"]:
+            guards.record_write_fuse_event(fuse_action_type, target_key=chat, db_path=ctx.db_path)
+            state["fuse_recorded"] = True
 
         return {
-            "dispatched": bool(send_res.get("dispatched")),
+            "dispatched": True,
             "baseline": baseline,
             "send_res": send_res,
             "upload": upload_summary,
@@ -514,21 +661,6 @@ def send_raw_chat_message(
 
     def _verify(ctx: WriteWorkflowContext, disp: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         disp = disp if isinstance(disp, dict) else (ctx.dispatch_result or {})
-        if not disp.get("dispatched"):
-            return {
-                "ok": False,
-                "status": disp.get("ledger_status", ledger.STATUS_FAILED_DEFINITE),
-                "exit_code": int(disp.get("exit_code", EXIT_FAILED_DEFINITE)),
-                "error": disp.get("error") or "dispatch_aborted",
-                "detail": disp.get("detail") or "",
-                "payload": {
-                    "sent": False,
-                    "chat": chat,
-                    "message_type": mtype,
-                    "upload": disp.get("upload"),
-                },
-            }
-
         send_res = disp.get("send_res") or {}
         baseline = disp.get("baseline") or {}
         base_err_icons = int(baseline.get("baseline_error_icon_count") or 0)
@@ -543,10 +675,11 @@ def send_raw_chat_message(
         check_msg = str(send_body.get("check_message") or "").strip()
 
         base_payload: Dict[str, Any] = {
+            **state["resolved_extra_payload"],
             "chat": chat,
-            "sent": True,
+            "sent": False,
             "message_type": mtype,
-            "kind": msg_kind,
+            "kind": state["msg_kind"],
             "conversation_id": (state.get("conv_ctx") or {}).get("conversation_id", ""),
             "client_message_id": client_msg_id,
             "msg_id": server_msg_id,
@@ -652,12 +785,13 @@ def send_raw_chat_message(
                     server_msg_id=server_msg_id,
                     client_msg_id=client_msg_id,
                     expected_msg_type=mtype,
+                    baseline=baseline,
                 )
                 if after_err_icons > base_err_icons or (matched_item and matched_item.get("has_failed_icon")):
                     break
                 if matched_item and (
                     matched_item.get("is_self_visible_only")
-                    or (matched_item.get("im_callback_status_code") not in (None, "", "0"))
+                    or (matched_item.get("im_callback_status_code") not in (None, "", "0", 0))
                 ):
                     break
                 if matched_item and matched_item.get("is_delivered") and not matched_item.get("is_sending"):
@@ -688,7 +822,7 @@ def send_raw_chat_message(
         # Hard shadow-filter / ghost-message circuit breaker on Fiber readback (`s:visible` / `visible_code=1` / `im_callback_status_code!=0`)
         if matched_item and (
             matched_item.get("is_self_visible_only")
-            or (matched_item.get("im_callback_status_code") not in (None, "", "0"))
+            or (matched_item.get("im_callback_status_code") not in (None, "", "0", 0))
         ):
             db.db_set_state("fsm_state", "IDLE", db_path=ctx.db_path)
             return {
@@ -725,6 +859,7 @@ def send_raw_chat_message(
                 "detail": "im_cmd100_confirmed_with_readback" if readback_confirmed else "im_cmd100_server_id_confirmed",
                 "payload": {
                     **base_payload,
+                    "sent": True,
                     "verified": True,
                     "readback_confirmed": readback_confirmed,
                     "readback_kind": (matched_item or {}).get("kind"),
@@ -743,6 +878,13 @@ def send_raw_chat_message(
             "payload": {**base_payload, "verified": False},
         }
 
+    def _cleanup(ctx: WriteWorkflowContext) -> None:
+        try:
+            if db.db_get_state("fsm_state", "IDLE", db_path=ctx.db_path) == "SEND_VERIFY":
+                db.db_set_state("fsm_state", "IDLE", db_path=ctx.db_path)
+        except Exception:
+            pass
+
     runner = WriteWorkflowRunner(
         action_type=action_type,
         target_key=chat,
@@ -751,7 +893,7 @@ def send_raw_chat_message(
         dry_run=is_dry_run,
         audit_retry=audit_retry,
         max_attempts=max_attempts,
-        text_to_check=text_to_check,
+        text_to_check="",
         chat_name=chat,
         require_whitelist=True,
         fuse_action_type=fuse_action_type,
@@ -767,6 +909,8 @@ def send_raw_chat_message(
     )
 
     def _format(ctx: WriteWorkflowContext, payload: Dict[str, Any], code: int) -> Tuple[Dict[str, Any], int]:
+        for ek, ev in state["resolved_extra_payload"].items():
+            payload.setdefault(ek, ev)
         payload["chat"] = chat
         payload["message_type"] = mtype
         payload.setdefault("sent", False)
@@ -781,6 +925,7 @@ def send_raw_chat_message(
         locate_and_prepare=_locate_and_prepare,
         dispatch=_dispatch,
         verify=_verify,
+        cleanup=_cleanup,
         format_result=_format,
     )
     return payload, code

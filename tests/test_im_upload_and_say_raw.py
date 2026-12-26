@@ -2,9 +2,12 @@
 """Offline unit tests for Issue #39: generic MediaUploader (upload) and controlled say-raw (cmd 100)."""
 from __future__ import annotations
 
+import datetime as _dt
+import importlib.util
 import json
 import tempfile
 import unittest
+from unittest import mock
 import zlib
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -192,7 +195,7 @@ class TestMediaUploader(unittest.TestCase):
                                 "SessionKey": "session-key-001",
                                 "UploadHeader": {"X-Custom-Node": "1"},
                                 "StoreInfos": [{
-                                    "StoreUri": "tos-cn-o-18249/synthetic_obj_001",
+                                    "StoreUri": "tos-cn-o-00000/synthetic_obj_001",
                                     "Auth": "tos-auth-token-001",
                                 }],
                             }],
@@ -216,9 +219,9 @@ class TestMediaUploader(unittest.TestCase):
                     "ResponseMetadata": {},
                     "Result": {
                         "Results": [{
-                            "Uri": "tos-cn-o-18249/synthetic_obj_001",
+                            "Uri": "tos-cn-o-00000/synthetic_obj_001",
                             "Encryption": {
-                                "Uri": "tos-cn-o-18249/synthetic_obj_001",
+                                "Uri": "tos-cn-o-00000/synthetic_obj_001",
                                 "SecretKey": "a" * 64,
                                 "SourceMd5": im_upload.compute_md5_hex(sample_bytes),
                             },
@@ -247,7 +250,7 @@ class TestMediaUploader(unittest.TestCase):
         self.assertTrue(res1["ok"])
         self.assertFalse(res1["sts_cache_hit"])
         self.assertFalse(res1["retried_auth"])
-        self.assertEqual(res1["uri"], "tos-cn-o-18249/synthetic_obj_001")
+        self.assertEqual(res1["uri"], "tos-cn-o-00000/synthetic_obj_001")
         self.assertEqual(res1["skey"], "a" * 64)
         self.assertEqual(res1["crc32"], im_upload.compute_crc32_hex(sample_bytes))
         self.assertEqual(config_fetches[0], 1)
@@ -302,6 +305,81 @@ class TestMediaUploader(unittest.TestCase):
                 uploader.upload_file(big_p, space_name="aweme_im_files", max_bytes=1024)
             self.assertIn("file_too_large", ctx_big.exception.code)
         self.assertFalse(network_called[0])
+
+    def test_upload_gcm_missing_params_fails_fast_before_binary_post(self) -> None:
+        tos_post_called = [False]
+
+        def fake_http(method: str, url: str, headers: Dict[str, str], body: Optional[bytes], timeout: float):
+            if "upload/config/v2" in url:
+                return 200, {}, json.dumps({
+                    "public_file_config": {
+                        "space_name": "aweme_im_files",
+                        "access_key_id": "AKTP_KEY_1",
+                        "secret_access_key": "SK_1",
+                        "session_token": "ST_1",
+                        "expire_at": 4_100_000_000,
+                    }
+                }).encode("utf-8")
+            if "Action=ApplyUploadInner" in url:
+                return 200, {}, json.dumps({
+                    "ResponseMetadata": {},
+                    "Result": {
+                        "SDKParam": {},
+                        "InnerUploadAddress": {
+                            "UploadNodes": [{
+                                "UploadHost": "tos-up.example.invalid",
+                                "SessionKey": "sk-1",
+                                "StoreInfos": [{"StoreUri": "tos-cn-o-00000/obj", "Auth": "auth-1"}],
+                            }]
+                        },
+                    },
+                }).encode("utf-8")
+            if "/upload/v1/" in url:
+                tos_post_called[0] = True
+                return 200, {}, b'{"code":2000}'
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        uploader = im_upload.MediaUploader(sts_cache=im_upload.STSCache(), http_request_fn=fake_http)
+        with self.assertRaises(im_upload.UploadError) as ctx:
+            uploader.upload_bytes(b"secret file bytes", space_name="aweme_im_files", file_type="object", use_gcm_encryption=True)
+        self.assertEqual(ctx.exception.code, "missing_server_gcm_encryption_params")
+        self.assertFalse(tos_post_called[0])
+
+    def test_aws4_non_utc_dedupe_redaction_and_account_key_isolation(self) -> None:
+        sts = im_upload.STSCredentials("aweme_im_files", "AKLT_FAKE123456", "SK_SECRET", "ST_TOKEN", 4_100_000_000)
+        dt_plus8 = _dt.datetime(2026, 12, 26, 14, 0, 0, tzinfo=_dt.timezone(_dt.timedelta(hours=8)))
+        dt_utc = _dt.datetime(2026, 12, 26, 6, 0, 0, tzinfo=_dt.timezone.utc)
+        _u1, h1 = im_upload.sign_aws4_request(
+            method="GET",
+            url="https://vod.bytedanceapi.com/",
+            params={"Action": "ApplyUploadInner"},
+            sts=sts,
+            headers={"x-amz-date": "stale-dup", "Content-Type": "application/json"},
+            now_dt=dt_plus8,
+        )
+        _u2, h2 = im_upload.sign_aws4_request(
+            method="GET",
+            url="https://vod.bytedanceapi.com/",
+            params={"Action": "ApplyUploadInner"},
+            sts=sts,
+            headers={"content-type": "application/json"},
+            now_dt=dt_utc,
+        )
+        self.assertEqual(h1["X-Amz-Date"], "20261226T060000Z")
+        self.assertEqual(h1["Authorization"], h2["Authorization"])
+        self.assertNotIn("x-amz-date", h1)
+
+        scrubbed = im_upload.sanitize_upload_error(
+            "AKLT_ABCDEF123456 Credential=AKLT/2026/vod Signature=0123456789abcdef Cookie: sessionid=abc EncryptionKey=deadbeef secret_access_key=xyz skey=ffff"
+        )
+        for leak in ("AKLT_ABCDEF123456", "0123456789abcdef", "sessionid=abc", "deadbeef", "xyz", "ffff"):
+            self.assertNotIn(leak, scrubbed)
+
+        k1 = im_upload.derive_upload_account_key({}, "sessionid=account_a")
+        k2 = im_upload.derive_upload_account_key({}, "sessionid=account_b")
+        self.assertTrue(k1.startswith("ck:"))
+        self.assertNotEqual(k1, k2)
+        self.assertEqual(im_upload.derive_upload_account_key({"user_id": "12345"}, "sessionid=a"), "uid:12345")
 
 
 class TestImProtoAndSayRaw(unittest.TestCase):
@@ -372,15 +450,37 @@ class TestImProtoAndSayRaw(unittest.TestCase):
         self.assertFalse(res_file["ok"])
         self.assertIn("schema_invalid_file", res_file["error"])
 
-        # Verify parse_send_check_message detects shadow-filter 10502 / raw_check_code=1 (even when truncated)
+        # Verify parse_send_check_message detects shadow-filter 10502 / raw_check_code=1 (even when truncated or stringified)
         cm_10502 = im_proto.parse_send_check_message(
             '{"status_code":10502,"tips":"","raw_check_code":1,"truncated":'
         )
         self.assertTrue(cm_10502["rejected"])
         self.assertEqual(cm_10502["status_code"], 10502)
         self.assertEqual(cm_10502["raw_check_code"], 1)
+        cm_str = im_proto.parse_send_check_message('{"status_code":"10502","raw_check_code":"1"}')
+        self.assertTrue(cm_str["rejected"])
+        self.assertEqual(cm_str["status_code"], 10502)
         self.assertFalse(im_proto.parse_send_check_message("")["rejected"])
         self.assertFalse(im_proto.parse_send_check_message('{"status_code":0,"raw_check_code":0}')["rejected"])
+
+        # Long check_message > 1000 chars still parses trailing status_code before truncating preview
+        long_cm = json.dumps({"padding": "x" * 1200, "status_code": 10502, "raw_check_code": 1})
+        dec_long = im_proto.decode_im_response(_build_mock_im_send_response(check_message=long_cm))
+        self.assertFalse(dec_long["ok"])
+        self.assertTrue(dec_long["send_message_body"]["check_message_parsed"]["rejected"])
+        self.assertEqual(len(dec_long["send_message_body"]["check_message"]), 1000)
+
+        # Varint rejects 11-byte overflow (shift >= 70)
+        with self.assertRaises(ValueError):
+            im_proto.decode_varint(b"\x80" * 10 + b"\x01", 0)
+
+        # type=5 rejects empty animate_url: {}
+        res_empty_anim = im_proto.validate_raw_message_payload(5, {"aweType": 501, "width": 100, "height": 100, "animate_url": {}})
+        self.assertFalse(res_empty_anim["ok"])
+
+        # redact_content_for_preview scrubs camelCase secret keys
+        red = im_proto.redact_content_for_preview({"secretKey": "abc", "encryptionKey": "def", "auth": "ghi"})
+        self.assertTrue(all("redacted" in str(v) for v in red.values()))
 
     def test_say_raw_dry_run_idempotency_unknown_audit_and_red_icon_abort(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -397,7 +497,7 @@ class TestImProtoAndSayRaw(unittest.TestCase):
                 "data_size": 128,
                 "md5": "a" * 32,
                 "skey": "b" * 64,
-                "uri": "tos-cn-o-18249/demo_obj",
+                "uri": "tos-cn-o-00000/demo_obj",
                 "createdAt": 0,
                 "is_card": False,
                 "msgHint": "",
@@ -622,6 +722,194 @@ class TestImProtoAndSayRaw(unittest.TestCase):
             self.assertEqual(c_sh2, EXIT_FAILED_DEFINITE)
             self.assertEqual(p_sh2["error"], "im_send_shadow_filtered")
             self.assertTrue(p_sh2.get("is_self_visible_only"))
+
+    def test_review_regressions_conv_mismatch_stale_tail_audit_ghost_and_fsm_reset(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            db_path = Path(td) / "state.db"
+            send_env = Path(td) / "send.env"
+            send_env.write_text("DOUYIN_BOT_ALLOW_SEND=1\n", encoding="utf-8")
+            db.init_db(db_path)
+            guards.allow_chat("示例好友", db_path=db_path)
+
+            file_content = {
+                "aweType": 15001,
+                "name": "demo.txt",
+                "format": "txt",
+                "data_size": 128,
+                "md5": "a" * 32,
+                "skey": "b" * 64,
+                "uri": "tos-cn-o-00000/demo_obj",
+                "createdAt": 0,
+                "is_card": False,
+                "msgHint": "",
+            }
+
+            # 1. Cross-conversation context mismatch fails closed with zero cmd 100 dispatch!
+            http_called = [0]
+
+            def fail_http(*_a: Any, **_kw: Any):
+                http_called[0] += 1
+                raise AssertionError("cmd 100 must NOT be dispatched on conversation mismatch")
+
+            cdp_wrong_ctx = _FakeChatCDP(conv_ctx={
+                "ok": True,
+                "conversation_id": "0:1:WRONG:999999",
+                "conv_short_id": "7000000000000008889",
+                "conv_type": 1,
+                "inbox_type": 0,
+                "ticket": "wrong_ticket",
+            })
+            p_mis, c_mis = im_sender.send_raw_chat_message(
+                "示例好友",
+                message_type=150,
+                content_obj=file_content,
+                send=True,
+                task_id="task-conv-mismatch",
+                db_path=db_path,
+                send_env_file=send_env,
+                connect_chat_fn=lambda **_kw: (cdp_wrong_ctx, {}),
+                health_check_fn=lambda _c: {"logged_in": True, "captcha_detected": False, "url": "https://www.douyin.com/chat"},
+                ensure_open_fn=lambda _c, _n, **_kw: {"ok": True, "conversation_id": "0:1:200001:999999"},
+                http_request_fn=fail_http,
+            )
+            self.assertEqual(c_mis, EXIT_FAILED_DEFINITE)
+            self.assertEqual(p_mis["error"], "conversation_context_mismatch")
+            self.assertEqual(http_called[0], 0)
+
+            # 2. Stale tail_msg fallback must NOT match previous message (prevents skipping red-icon/ghost check!)
+            stale_probe = {
+                "ok": True,
+                "self_count": 1,
+                "tail_msg_key": "7000000000000000001",
+                "items": [],
+                "tail_msg": {
+                    "msg_id": "7000000000000000001",
+                    "server_id": "7000000000000000001",
+                    "client_id": "old-cid",
+                    "msg_type": 150,
+                    "is_from_me": True,
+                    "is_delivered": True,
+                },
+            }
+            baseline = {
+                "baseline_self_count": 1,
+                "baseline_tail_msg_key": "7000000000000000001",
+                "tail_msg": {"server_id": "7000000000000000001", "client_id": "old-cid"},
+            }
+            self.assertIsNone(
+                im_sender._find_matching_readback_msg(
+                    stale_probe,
+                    server_msg_id="7000000000000007009",
+                    client_msg_id="new-cid",
+                    expected_msg_type=150,
+                    baseline=baseline,
+                )
+            )
+
+            # 3. --audit-retry matches client_message_id stored in ledger cid and NEVER confirms shadow-filtered ghost!
+            expected_cid = im_proto.derive_client_message_id("task-audit-ghost", "0:1:200001:999999", 150)
+            ledger.claim("task-audit-ghost", "示例好友", "chat_send_raw", db_path=db_path)
+            ledger.mark(
+                "task-audit-ghost",
+                "示例好友",
+                "chat_send_raw",
+                ledger.STATUS_UNKNOWN_NEED_AUDIT,
+                cid=expected_cid,
+                detail="transport_timeout",
+                db_path=db_path,
+            )
+            cdp_audit_ghost = _FakeChatCDP(messages_seq=[{
+                "ok": True,
+                "total_dom_boxes": 1,
+                "items": [{
+                    "msg_id": "7000000000000008111",
+                    "server_id": "7000000000000008111",
+                    "client_id": expected_cid,
+                    "msg_type": 150,
+                    "is_from_me": True,
+                    "is_delivered": False,
+                    "is_self_visible_only": True,
+                    "im_callback_status_code": "10502",
+                    "created_at": 1766500001000,
+                }],
+            }])
+            p_ag, c_ag = im_sender.send_raw_chat_message(
+                "示例好友",
+                message_type=150,
+                content_obj=file_content,
+                send=True,
+                task_id="task-audit-ghost",
+                audit_retry=True,
+                db_path=db_path,
+                send_env_file=send_env,
+                connect_chat_fn=lambda **_kw: (cdp_audit_ghost, {}),
+                health_check_fn=lambda _c: {"logged_in": True, "captcha_detected": False, "url": "https://www.douyin.com/chat"},
+                ensure_open_fn=lambda _c, _n, **_kw: {"ok": True, "conversation_id": "0:1:200001:999999"},
+                http_request_fn=fail_http,
+            )
+            self.assertEqual(c_ag, EXIT_FAILED_DEFINITE)
+            self.assertEqual(p_ag["error"], "im_send_shadow_filtered")
+            self.assertEqual(p_ag["ledger_status"], ledger.STATUS_FAILED_DEFINITE)
+
+            # 4. --audit-retry fails closed if any item lacks timestamp
+            ledger.claim("task-audit-nots", "示例好友", "chat_send_raw", db_path=db_path)
+            ledger.mark("task-audit-nots", "示例好友", "chat_send_raw", ledger.STATUS_UNKNOWN_NEED_AUDIT, db_path=db_path)
+            cdp_nots = _FakeChatCDP(messages_seq=[{
+                "ok": True,
+                "total_dom_boxes": 1,
+                "items": [{"msg_id": "7000000000000000123", "is_from_me": False, "created_at": None}],
+            }])
+            p_nt, c_nt = im_sender.send_raw_chat_message(
+                "示例好友",
+                message_type=150,
+                content_obj=file_content,
+                send=True,
+                task_id="task-audit-nots",
+                audit_retry=True,
+                db_path=db_path,
+                send_env_file=send_env,
+                connect_chat_fn=lambda **_kw: (cdp_nots, {}),
+                health_check_fn=lambda _c: {"logged_in": True, "captcha_detected": False, "url": "https://www.douyin.com/chat"},
+                ensure_open_fn=lambda _c, _n, **_kw: {"ok": True, "conversation_id": "0:1:200001:999999"},
+                http_request_fn=fail_http,
+            )
+            self.assertEqual(c_nt, EXIT_UNKNOWN_AUDIT)
+            self.assertEqual(p_nt["error"], "audit_inconclusive")
+
+            # 5. Pre-dispatch prepare failure leaves fsm_state == IDLE (never stuck in SEND_VERIFY)
+            p_pf, c_pf = im_sender.send_raw_chat_message(
+                "示例好友",
+                message_type=150,
+                content_obj=file_content,
+                send=True,
+                task_id="task-prep-fail",
+                prepare_content_fn=lambda _ctx, _env: {"ok": False, "error": "simulated_upload_failure"},
+                db_path=db_path,
+                send_env_file=send_env,
+                connect_chat_fn=lambda **_kw: (_FakeChatCDP(), {}),
+                health_check_fn=lambda _c: {"logged_in": True, "captcha_detected": False, "url": "https://www.douyin.com/chat"},
+                ensure_open_fn=lambda _c, _n, **_kw: {"ok": True, "conversation_id": "0:1:200001:999999"},
+                http_request_fn=fail_http,
+            )
+            self.assertEqual(c_pf, EXIT_FAILED_DEFINITE)
+            self.assertEqual(p_pf["error"], "simulated_upload_failure")
+            self.assertEqual(db.db_get_state("fsm_state", "IDLE", db_path=db_path), "IDLE")
+
+    def test_bin_douyin_chat_facade_forwards_patches_to_new_im_submodules(self) -> None:
+        facade_path = Path(__file__).resolve().parent.parent / "bin" / "douyin_chat.py"
+        spec = importlib.util.spec_from_file_location("douyin_chat_facade_test", str(facade_path))
+        assert spec and spec.loader
+        import sys
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules["douyin_chat_facade_test"] = mod
+        try:
+            spec.loader.exec_module(mod)
+            sentinel = lambda *_a, **_kw: {"ok": False, "error": "patched"}
+            with mock.patch.object(mod, "probe_conversation_context", sentinel):
+                self.assertIs(im_sender.probe_conversation_context, sentinel)
+            self.assertIsNot(im_sender.probe_conversation_context, sentinel)
+        finally:
+            sys.modules.pop("douyin_chat_facade_test", None)
 
 
 if __name__ == "__main__":

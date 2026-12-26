@@ -24,12 +24,12 @@ from .im_upload import (
     HttpRequestFn,
     MediaUploader,
     UploadError,
-    compute_md5_hex,
+    compute_file_md5_hex,
     default_http_request,
+    derive_upload_account_key,
     extract_cookie_header_from_cdp,
     validate_upload_file_path,
 )
-from .inbox import ensure_conversation_open
 
 CUSTOM_STICKER_AGGREGATION_URL = (
     "https://www.douyin.com/aweme/v1/web/im/resource/list/aggregation/"
@@ -206,15 +206,21 @@ def fetch_emoji_catalog(
             st, _rh, raw = transport("GET", CUSTOM_STICKER_AGGREGATION_URL, hdrs, None, timeout)
             if st == 200 and raw:
                 data = json.loads(raw.decode("utf-8"))
-                cs = data.get("custom_sticker_page_list") if isinstance(data, dict) else None
-                res_list = (cs or {}).get("resources") if isinstance(cs, dict) else None
-                raw_stickers = (res_list[0].get("stickers") if isinstance(res_list, list) and res_list and isinstance(res_list[0], dict) else None) or []
-                for entry in raw_stickers:
-                    parsed = _parse_sticker_entry(entry, source="favorite")
-                    if parsed and parsed["id"] not in seen_ids:
-                        seen_ids.add(parsed["id"])
-                        items.append(parsed)
-                        counts["favorite"] += 1
+                sc = data.get("status_code") if isinstance(data, dict) else None
+                if sc not in (None, 0):
+                    errors_seen.append(f"favorite_status_{sc}")
+                else:
+                    cs = data.get("custom_sticker_page_list") if isinstance(data, dict) else None
+                    res_list = (cs or {}).get("resources") if isinstance(cs, dict) else None
+                    for res_entry in (res_list if isinstance(res_list, list) else []):
+                        if not isinstance(res_entry, dict):
+                            continue
+                        for entry in (res_entry.get("stickers") or []):
+                            parsed = _parse_sticker_entry(entry, source="favorite")
+                            if parsed and parsed["id"] not in seen_ids:
+                                seen_ids.add(parsed["id"])
+                                items.append(parsed)
+                                counts["favorite"] += 1
             elif st != 200:
                 errors_seen.append(f"favorite_http_{st}")
         except Exception as exc:
@@ -225,14 +231,18 @@ def fetch_emoji_catalog(
             st, _rh, raw = transport("GET", TRENDING_STICKER_AGGREGATION_URL, hdrs, None, timeout)
             if st == 200 and raw:
                 data = json.loads(raw.decode("utf-8"))
-                ed = data.get("emoticon_data") if isinstance(data, dict) else None
-                raw_stickers = (ed or {}).get("stickers") if isinstance(ed, dict) else None
-                for entry in (raw_stickers or []):
-                    parsed = _parse_sticker_entry(entry, source="trending")
-                    if parsed and parsed["id"] not in seen_ids:
-                        seen_ids.add(parsed["id"])
-                        items.append(parsed)
-                        counts["trending"] += 1
+                sc = data.get("status_code") if isinstance(data, dict) else None
+                if sc not in (None, 0):
+                    errors_seen.append(f"trending_status_{sc}")
+                else:
+                    ed = data.get("emoticon_data") if isinstance(data, dict) else None
+                    raw_stickers = (ed or {}).get("stickers") if isinstance(ed, dict) else None
+                    for entry in (raw_stickers or []):
+                        parsed = _parse_sticker_entry(entry, source="trending")
+                        if parsed and parsed["id"] not in seen_ids:
+                            seen_ids.add(parsed["id"])
+                            items.append(parsed)
+                            counts["trending"] += 1
             elif st != 200:
                 errors_seen.append(f"trending_http_{st}")
         except Exception as exc:
@@ -299,7 +309,7 @@ def validate_local_gif(
     width, height = struct.unpack("<HH", hdr[6:10])
     if width <= 0 or height <= 0:
         return {"ok": False, "error": "invalid_gif_dimensions"}
-    md5_hex = compute_md5_hex(p.read_bytes())
+    md5_hex = compute_file_md5_hex(p)
     return {
         **base,
         "width": int(width),
@@ -459,9 +469,10 @@ def run_say_emoji(
 
         def _prepare_gif(_ctx: WriteWorkflowContext, env: Dict[str, Any]) -> Dict[str, Any]:
             conv_ctx = env.get("conv_ctx") or {}
-            acct_key = str(conv_ctx.get("user_id") or "default")
+            cookie_hdr = str(env.get("cookie_header") or "")
+            acct_key = derive_upload_account_key(conv_ctx, cookie_hdr)
             uploader = MediaUploader(
-                cookie_header=str(env.get("cookie_header") or ""),
+                cookie_header=cookie_hdr,
                 account_key=acct_key,
                 http_request_fn=http_request_fn,
             )
@@ -529,42 +540,37 @@ def run_say_emoji(
         return payload, code
 
     # Route 1: Zero-upload native sticker (type=5, aweType=501)
-    _connect = connect_chat_fn or cdp_rt.connect_chat_hydrated
-    cdp_lookup, _ = _connect(bring_to_front=False)
-    try:
-        cookie_hdr = extract_cookie_header_from_cdp(cdp_lookup)
-    finally:
-        cdp_lookup.close()
-
-    cat = fetch_emoji_catalog(cookie_hdr, source=source, limit=200, http_request_fn=http_request_fn)
-    if not cat.get("ok"):
+    # Resolved lazily inside WriteWorkflowRunner step 9 (AFTER pre-browser gates & 5-state ledger
+    # prechecks, reusing the single CDP session).
+    def _resolve_sticker(_ctx: WriteWorkflowContext, env: Dict[str, Any]) -> Dict[str, Any]:
+        cookie_hdr = str(env.get("cookie_header") or "")
+        cat = fetch_emoji_catalog(cookie_hdr, source=source, limit=200, http_request_fn=http_request_fn)
+        if not cat.get("ok"):
+            return {
+                "ok": False,
+                "error": "emoji_catalog_fetch_failed",
+                "exit_code": EXIT_FAILED_DEFINITE,
+                "payload": {"errors": cat.get("errors") or []},
+            }
+        chosen = select_emoji_item(cat.get("items") or [], emoji_id=clean_eid, query=clean_query)
+        if chosen is None:
+            return {
+                "ok": False,
+                "error": f"emoji_not_found:{clean_eid or clean_query}",
+                "exit_code": EXIT_INVALID_ARG,
+                "payload": {"counts": cat.get("counts")},
+            }
         return {
-            "ok": False,
-            "sent": False,
-            "tab_role": "chat",
-            "chat": chat,
-            "route": "sticker_type5",
-            "error": "emoji_catalog_fetch_failed",
-            "errors": cat.get("errors") or [],
-        }, EXIT_FAILED_DEFINITE
+            "ok": True,
+            "content": build_emoji_type5_content(chosen),
+            "payload": {"emoji": sanitize_emoji_item_for_output(chosen)},
+        }
 
-    chosen = select_emoji_item(cat.get("items") or [], emoji_id=clean_eid, query=clean_query)
-    if chosen is None:
-        return {
-            "ok": False,
-            "sent": False,
-            "tab_role": "chat",
-            "chat": chat,
-            "route": "sticker_type5",
-            "error": f"emoji_not_found:{clean_eid or clean_query}",
-            "counts": cat.get("counts"),
-        }, EXIT_INVALID_ARG
-
-    content = build_emoji_type5_content(chosen)
     payload, code = send_raw_chat_message(
         chat,
         message_type=im_proto.MSG_TYPE_BIG_EMOJI,
-        content_obj=content,
+        content_obj=None,
+        resolve_content_fn=_resolve_sticker,
         send=send,
         task_id=task_id,
         audit_retry=audit_retry,
@@ -580,7 +586,6 @@ def run_say_emoji(
         http_request_fn=http_request_fn,
     )
     payload["route"] = "sticker_type5"
-    payload["emoji"] = sanitize_emoji_item_for_output(chosen)
     return payload, code
 
 

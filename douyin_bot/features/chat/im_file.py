@@ -20,7 +20,8 @@ from .im_upload import (
     HttpRequestFn,
     MediaUploader,
     UploadError,
-    compute_md5_hex,
+    compute_file_md5_hex,
+    derive_upload_account_key,
     validate_upload_file_path,
 )
 
@@ -78,8 +79,17 @@ def run_say_file(
             "file": fv,
         }, EXIT_INVALID_ARG
 
-    local_bytes = Path(fv["path"]).read_bytes()
-    local_md5 = compute_md5_hex(local_bytes)
+    try:
+        local_md5 = compute_file_md5_hex(fv["path"])
+    except OSError as exc:
+        return {
+            "ok": False,
+            "sent": False,
+            "tab_role": "chat",
+            "chat": chat,
+            "error": f"file_read_failed:{exc}",
+            "file": fv,
+        }, EXIT_INVALID_ARG
     file_meta = {
         "path": fv["path"],
         "name": fv["name"],
@@ -99,15 +109,16 @@ def run_say_file(
 
     def _prepare_file(_ctx: WriteWorkflowContext, env: Dict[str, Any]) -> Dict[str, Any]:
         conv_ctx = env.get("conv_ctx") or {}
-        acct_key = str(conv_ctx.get("user_id") or "default")
+        cookie_hdr = str(env.get("cookie_header") or "")
+        acct_key = derive_upload_account_key(conv_ctx, cookie_hdr)
         uploader = MediaUploader(
-            cookie_header=str(env.get("cookie_header") or ""),
+            cookie_header=cookie_hdr,
             account_key=acct_key,
             http_request_fn=http_request_fn,
         )
         try:
-            up = uploader.upload_bytes(
-                local_bytes,
+            up = uploader.upload_file(
+                fv["path"],
                 space_name="aweme_im_files",
                 file_type="object",
                 use_gcm_encryption=True,
@@ -121,11 +132,13 @@ def run_say_file(
                 "error": "file_upload_incomplete_encryption",
                 "detail": "CommitUploadInner did not return both Encryption.Uri and Encryption.SecretKey.",
             }
+        actual_md5 = str(up.get("local_md5") or local_md5)
+        actual_size = int(up.get("size_bytes") or fv["size_bytes"])
         content = build_file_type150_content(
             name=fv["name"],
             file_format=fv["ext"],
-            data_size=fv["size_bytes"],
-            md5=local_md5,
+            data_size=actual_size,
+            md5=actual_md5,
             skey=up["skey"],
             uri=up["uri"],
         )
@@ -135,9 +148,9 @@ def run_say_file(
             "upload": {
                 "space_name": up["space_name"],
                 "uri": up["uri"],
-                "size_bytes": fv["size_bytes"],
+                "size_bytes": actual_size,
                 "crc32": up["crc32"],
-                "md5": local_md5,
+                "md5": actual_md5,
                 "sts_cache_hit": up.get("sts_cache_hit", False),
             },
         }

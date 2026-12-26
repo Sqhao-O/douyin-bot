@@ -59,7 +59,13 @@ _DEFAULT_UA = (
 )
 
 _SECRET_SUBSTR_RE = re.compile(
-    r"(?:AKTP[A-Za-z0-9_-]{8,}|x-amz-security-token[^\s,;]*|Authorization:\s*[^\r\n]+|session_token[\"']?\s*[:=]\s*[\"']?[^\"',\s}]+)",
+    r"(?:(?:AKTP|AKLT)[A-Za-z0-9_-]{8,}"
+    r"|x-amz-security-token[^\s,;]*"
+    r"|Authorization:\s*[^\r\n]+"
+    r"|Cookie:\s*[^\r\n]+"
+    r"|Credential=[^\s,;\"']+"
+    r"|Signature=[0-9a-fA-F]{16,}"
+    r"|(?:session_token|secret_access_key|EncryptionKey|skey)[\"']?\s*[:=]\s*[\"']?[^\"',\s}]+)",
     re.IGNORECASE,
 )
 
@@ -90,6 +96,23 @@ def compute_crc32_hex(data: bytes) -> str:
 def compute_md5_hex(data: bytes) -> str:
     """Compute 32-character lowercase hexadecimal MD5 digest."""
     return hashlib.md5(data).hexdigest().lower()
+
+
+def compute_file_md5_hex(file_path: Union[str, Path]) -> str:
+    """Stream-compute 32-character lowercase hexadecimal MD5 without loading whole file into RAM."""
+    with Path(file_path).open("rb") as fh:
+        return hashlib.file_digest(fh, "md5").hexdigest().lower()
+
+
+def derive_upload_account_key(conv_ctx: Optional[Dict[str, Any]], cookie_header: str) -> str:
+    """Derive per-account STS cache partition key without sharing a global 'default' bucket."""
+    uid = str((conv_ctx or {}).get("user_id") or "").strip()
+    if uid:
+        return f"uid:{uid}"
+    ck = str(cookie_header or "").strip()
+    if ck:
+        return f"ck:{hashlib.sha256(ck.encode('utf-8')).hexdigest()[:16]}"
+    return "default"
 
 
 def validate_upload_file_path(
@@ -246,24 +269,29 @@ def sign_aws4_request(
     dt = now_dt or _dt.datetime.now(_dt.timezone.utc)
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=_dt.timezone.utc)
+    else:
+        dt = dt.astimezone(_dt.timezone.utc)
     amz_date = dt.strftime("%Y%m%dT%H%M%SZ")
     date_stamp = amz_date[:8]
 
-    hdrs: Dict[str, str] = {str(k): str(v) for k, v in (headers or {}).items()}
-    hdrs["X-Amz-Date"] = amz_date
+    hdrs_ci: Dict[str, Tuple[str, str]] = {}
+    for k, v in (headers or {}).items():
+        hdrs_ci[str(k).lower()] = (str(k), str(v))
+    hdrs_ci["x-amz-date"] = ("X-Amz-Date", amz_date)
     if sts.session_token:
-        hdrs["x-amz-security-token"] = sts.session_token
+        hdrs_ci["x-amz-security-token"] = ("x-amz-security-token", sts.session_token)
 
     body_bytes = bytes(body or b"")
     body_hash = hashlib.sha256(body_bytes).hexdigest()
     if body_bytes:
-        hdrs["X-Amz-Content-Sha256"] = body_hash
+        hdrs_ci["x-amz-content-sha256"] = ("X-Amz-Content-Sha256", body_hash)
+
+    hdrs: Dict[str, str] = {orig_k: val for orig_k, val in hdrs_ci.values()}
 
     # Sign all non-excluded headers (matching uploader SDK `isSignableHeader`)
     excluded = {"authorization", "user-agent", "content-length", "connection"}
     signable: List[Tuple[str, str]] = []
-    for k, v in hdrs.items():
-        kl = k.lower()
+    for kl, (_orig_k, v) in hdrs_ci.items():
         if kl.startswith("x-amz-") or kl not in excluded:
             norm_v = re.sub(r"\s+", " ", str(v)).strip()
             signable.append((kl, norm_v))
@@ -331,6 +359,11 @@ def default_http_request(
             raw = exc.read()
         except Exception:
             pass
+        finally:
+            try:
+                exc.close()
+            except Exception:
+                pass
         resp_hdrs = {k.lower(): v for k, v in (exc.headers.items() if exc.headers else [])}
         return int(exc.code or 0), resp_hdrs, raw
     except Exception as exc:
@@ -684,12 +717,26 @@ class MediaUploader:
 
                 enc_mode = None
                 enc_key = apply_info.get("encryption_key") or ""
-                if use_gcm_encryption and apply_info.get("server_gcm_encryption_mode") is not None and file_type != "image":
+                if use_gcm_encryption:
+                    if file_type == "image":
+                        raise UploadError(
+                            "invalid_gcm_encryption_file_type",
+                            "Server GCM encryption is only valid for non-image object uploads",
+                        )
+                    if apply_info.get("server_gcm_encryption_mode") is None or not enc_key:
+                        raise UploadError(
+                            "missing_server_gcm_encryption_params",
+                            "ApplyUploadInner omitted required server GCM encryption params; refusing plaintext upload",
+                        )
                     enc_mode = apply_info["server_gcm_encryption_mode"]
                     extra_hdrs["X-Upload-Server-Gcm-Encryption-Mode"] = str(enc_mode)
-                    if enc_key:
-                        extra_hdrs["X-Upload-Server-Gcm-Encryption-Key"] = enc_key
-                elif use_server_encryption and apply_info.get("server_encryption_mode") is not None:
+                    extra_hdrs["X-Upload-Server-Gcm-Encryption-Key"] = enc_key
+                elif use_server_encryption:
+                    if apply_info.get("server_encryption_mode") is None:
+                        raise UploadError(
+                            "missing_server_encryption_params",
+                            "ApplyUploadInner omitted required server encryption mode; refusing plaintext upload",
+                        )
                     enc_mode = apply_info["server_encryption_mode"]
                     extra_hdrs["X-Upload-Server-Encryption-Mode"] = str(enc_mode)
                     if enc_key:
@@ -759,7 +806,13 @@ class MediaUploader:
         v = validate_upload_file_path(file_path, max_bytes=max_bytes)
         if not v.get("ok"):
             raise UploadError(str(v.get("error") or "invalid_file"), str(v.get("error") or "invalid_file"))
-        data = Path(v["path"]).read_bytes()
+        cap = max(1, int(max_bytes))
+        with Path(v["path"]).open("rb") as fh:
+            data = fh.read(cap + 1)
+        if not data:
+            raise UploadError("file_empty", "file_empty")
+        if len(data) > cap:
+            raise UploadError("file_too_large", f"Upload size exceeds limit {cap}")
         res = self.upload_bytes(
             data,
             space_name=space_name,
@@ -790,6 +843,8 @@ __all__ = [
     "sanitize_upload_error",
     "compute_crc32_hex",
     "compute_md5_hex",
+    "compute_file_md5_hex",
+    "derive_upload_account_key",
     "validate_upload_file_path",
     "STSCredentials",
     "STSCache",

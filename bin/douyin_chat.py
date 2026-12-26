@@ -21,12 +21,23 @@ if str(_BIN_DIR) not in sys.path:
 
 import douyin_cdp as cdpmod  # noqa: E402, F401
 from douyin_bot.features import chat as _chat_pkg  # noqa: E402
-from douyin_bot.features.chat import actions, composer_ops, helpers, inbox, messages  # noqa: E402
+from douyin_bot.features.chat import actions, composer_ops, helpers, im_emoji, im_file, im_sender, im_upload, inbox, messages  # noqa: E402
 from douyin_bot.features.chat import *  # noqa: E402, F401, F403
 from douyin_bot.features.chat import __all__ as _CHAT_ALL  # noqa: E402
 from douyin_bot.runtime import interact  # noqa: E402, F401
 
-_SUBMODULES: Tuple[Any, ...] = (_chat_pkg, helpers, inbox, messages, composer_ops, actions)
+_SUBMODULES: Tuple[Any, ...] = (
+    _chat_pkg,
+    helpers,
+    inbox,
+    messages,
+    composer_ops,
+    actions,
+    im_upload,
+    im_sender,
+    im_emoji,
+    im_file,
+)
 
 _OWNER_MODULES: Dict[str, Tuple[Any, ...]] = {
     "collect_chat_messages": (_chat_pkg, messages, composer_ops, actions),
@@ -41,7 +52,7 @@ _OWNER_MODULES: Dict[str, Tuple[Any, ...]] = {
     "_verify_open_chat_matches": (_chat_pkg, inbox),
     "_find_visible_conversation_point": (_chat_pkg, inbox),
     "_click_and_wait_conversation_open": (_chat_pkg, inbox),
-    "ensure_conversation_open": (_chat_pkg, inbox, actions),
+    "ensure_conversation_open": (_chat_pkg, inbox, actions, im_sender),
     "open_im_drawer": (_chat_pkg, inbox),
     "send_chat_image": (_chat_pkg, composer_ops, actions),
     "focus_chat_input": (_chat_pkg, composer_ops, actions),
@@ -50,6 +61,15 @@ _OWNER_MODULES: Dict[str, Tuple[Any, ...]] = {
     "react_to_message_in_open_chat": (_chat_pkg, messages, actions),
     "recall_message_in_open_chat": (_chat_pkg, messages, actions),
     "scroll_chat_history_up": (_chat_pkg, messages, actions),
+    "probe_conversation_context": (_chat_pkg, im_sender),
+    "send_raw_chat_message": (_chat_pkg, im_sender, im_emoji, im_file),
+    "MediaUploader": (_chat_pkg, im_upload, im_emoji, im_file),
+    "default_http_request": (_chat_pkg, im_upload, im_sender, im_emoji),
+    "extract_cookie_header_from_cdp": (_chat_pkg, im_upload, im_sender, im_emoji),
+    "fetch_emoji_catalog": (_chat_pkg, im_emoji),
+    "run_list_emojis": (_chat_pkg, im_emoji),
+    "run_say_emoji": (_chat_pkg, im_emoji),
+    "run_say_file": (_chat_pkg, im_file),
     "interact": (messages, composer_ops),
 }
 

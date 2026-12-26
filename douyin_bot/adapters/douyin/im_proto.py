@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import math
 import re
 import uuid
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -84,13 +83,18 @@ _FORBIDDEN_CONTENT_KEYS = frozenset({
 _SECRET_PREVIEW_KEYS = frozenset({
     "skey",
     "secret_key",
+    "secretkey",
     "secret_access_key",
     "session_token",
+    "sessiontoken",
     "access_key_id",
+    "accesskeyid",
     "ticket",
     "token",
     "inline_sign",
     "encryption_key",
+    "encryptionkey",
+    "auth",
 })
 
 
@@ -127,7 +131,7 @@ def decode_varint(buf: bytes, pos: int) -> Tuple[int, int]:
         if not (b & 0x80):
             return val, pos
         shift += 7
-        if shift > 70:
+        if shift >= 70:
             raise ValueError("protobuf_varint_overflow")
     raise ValueError("protobuf_varint_truncated")
 
@@ -339,6 +343,18 @@ def encode_im_send_request(
     return b"".join(parts)
 
 
+def _coerce_optional_int(val: Any) -> Optional[int]:
+    if isinstance(val, bool) or val is None:
+        return None
+    if isinstance(val, int):
+        return val
+    if isinstance(val, str):
+        s = val.strip()
+        if s and (s.isdigit() or (s.startswith("-") and s[1:].isdigit())):
+            return int(s)
+    return None
+
+
 def parse_send_check_message(check_message: str) -> Dict[str, Any]:
     """
     Parse Douyin `SendMessageResponseBody.check_message` JSON payload.
@@ -355,18 +371,16 @@ def parse_send_check_message(check_message: str) -> Dict[str, Any]:
         obj = json.loads(raw)
     except Exception:
         # Handle truncated check_message JSON safely via regex fallback
-        m_sc = re.search(r'"status_code"\s*:\s*(-?\d+)', raw)
-        m_rc = re.search(r'"raw_check_code"\s*:\s*(-?\d+)', raw)
+        m_sc = re.search(r'"status_code"\s*:\s*"?(-?\d+)"?', raw)
+        m_rc = re.search(r'"raw_check_code"\s*:\s*"?(-?\d+)"?', raw)
         sc = int(m_sc.group(1)) if m_sc else None
         rc = int(m_rc.group(1)) if m_rc else None
         rejected = bool((sc is not None and sc != 0) or (rc is not None and rc != 0))
         return {"rejected": rejected, "status_code": sc, "raw_check_code": rc, "tips": ""}
     if not isinstance(obj, dict):
         return {"rejected": False, "status_code": None, "raw_check_code": None, "tips": ""}
-    raw_sc = obj.get("status_code")
-    raw_rc = obj.get("raw_check_code")
-    sc = int(raw_sc) if isinstance(raw_sc, int) and not isinstance(raw_sc, bool) else None
-    rc = int(raw_rc) if isinstance(raw_rc, int) and not isinstance(raw_rc, bool) else None
+    sc = _coerce_optional_int(obj.get("status_code"))
+    rc = _coerce_optional_int(obj.get("raw_check_code"))
     tips = str(obj.get("tips") or "").strip()[:160]
     rejected = bool((sc is not None and sc != 0) or (rc is not None and rc != 0))
     return {"rejected": rejected, "status_code": sc, "raw_check_code": rc, "tips": tips}
@@ -385,6 +399,7 @@ def decode_send_message_response_body(raw: bytes) -> Dict[str, Any]:
         "is_async_send": False,
         "has_new_ticket": False,
     }
+    raw_check_msg = ""
     for fnum, wtype, val in decode_fields(raw):
         if fnum == 1 and wtype == 0:
             sid = _to_signed_int64(val)
@@ -398,14 +413,15 @@ def decode_send_message_response_body(raw: bytes) -> Dict[str, Any]:
         elif fnum == 5 and wtype == 0:
             out["check_code"] = _to_signed_int64(val)
         elif fnum == 6 and wtype == 2:
-            out["check_message"] = val.decode("utf-8", errors="replace")[:1000]
+            raw_check_msg = val.decode("utf-8", errors="replace")[:16384]
+            out["check_message"] = raw_check_msg[:1000]
         elif fnum == 7 and wtype == 2:
             out["filtered_content"] = val.decode("utf-8", errors="replace")[:200]
         elif fnum == 8 and wtype == 0:
             out["is_async_send"] = bool(val)
         elif fnum == 9 and wtype == 2:
             out["has_new_ticket"] = bool(val)
-    out["check_message_parsed"] = parse_send_check_message(out["check_message"])
+    out["check_message_parsed"] = parse_send_check_message(raw_check_msg)
     return out
 
 
@@ -644,9 +660,15 @@ def validate_raw_message_payload(
             and isinstance(url_obj.get("url_list"), list)
             and any(isinstance(u, str) and u.strip() for u in url_obj["url_list"])
         )
-        has_anim = isinstance(content_obj.get("animate_url"), dict)
-        if not (has_url_uri or has_url_list or has_anim):
-            return {"ok": False, "error": "schema_invalid_emoji:missing_url", "detail": "type=5 requires url.uri, url.url_list, or animate_url."}
+        anim_obj = content_obj.get("animate_url")
+        has_anim_uri = isinstance(anim_obj, dict) and isinstance(anim_obj.get("uri"), str) and bool(anim_obj["uri"].strip())
+        has_anim_list = (
+            isinstance(anim_obj, dict)
+            and isinstance(anim_obj.get("url_list"), list)
+            and any(isinstance(u, str) and u.strip() for u in anim_obj["url_list"])
+        )
+        if not (has_url_uri or has_url_list or has_anim_uri or has_anim_list):
+            return {"ok": False, "error": "schema_invalid_emoji:missing_url", "detail": "type=5 requires url or animate_url with non-empty uri or url_list."}
         w = content_obj.get("width")
         h = content_obj.get("height")
         if isinstance(w, bool) or isinstance(h, bool) or not isinstance(w, int) or not isinstance(h, int) or w <= 0 or h <= 0:
